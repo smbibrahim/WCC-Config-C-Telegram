@@ -3,6 +3,7 @@ import os
 import re
 import threading
 import time
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 
 import requests
 from flask import Flask, jsonify, request
@@ -63,10 +64,21 @@ def decode(data):
         raise ValueError("invalid parameters")
 
     direction = 1 if kind == "WCC_LONG" else -1
+    rules = get_binance_symbol_rules(ticker)
+    tick_size = rules["tick_size"]
+
+    # Entry: nearest valid tick. TP/SL: round outward so the configured
+    # reward/risk levels are not accidentally made closer by formatting.
+    raw_tp = Decimal(str(price)) * (
+        Decimal("1") + Decimal(str(direction)) * Decimal(str(take_profit_pct)) / Decimal("100")
+    )
+    raw_sl = Decimal(str(price)) * (
+        Decimal("1") - Decimal(str(direction)) * Decimal(str(stop_loss_pct)) / Decimal("100")
+    )
     values = {
-        "entry": f"{price:.3f}",
-        "tp": f"{price * (1 + direction * take_profit_pct / 100):.3f}",
-        "sl": f"{price * (1 - direction * stop_loss_pct / 100):.3f}",
+        "entry": price_to_tick(price, tick_size, ROUND_HALF_UP),
+        "tp": price_to_tick(raw_tp, tick_size, ROUND_CEILING if direction == 1 else ROUND_FLOOR),
+        "sl": price_to_tick(raw_sl, tick_size, ROUND_FLOOR if direction == 1 else ROUND_CEILING),
         "leverage": str(leverage_int),
         "margin": margin_mode,
     }
