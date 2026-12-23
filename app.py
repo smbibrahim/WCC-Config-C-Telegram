@@ -16,6 +16,56 @@ seen = {}
 # Accept any valid chart ticker instead of restricting the relay to ICP.
 TICKER_RE = re.compile(r"^[A-Z0-9]{2,30}(?:\.[A-Z0-9]{1,5})?$")
 
+# Binance USDⓈ-M symbol filters are the source of truth for price increments.
+# Cache exchangeInfo briefly to avoid an API request on every TradingView alert.
+_exchange_info_lock = threading.Lock()
+_exchange_info_cache = {"expires_at": 0.0, "symbols": {}}
+EXCHANGE_INFO_TTL_SECONDS = 3600
+
+
+def get_binance_symbol_rules(ticker):
+    symbol = ticker.removesuffix(".P")
+    now = time.monotonic()
+    with _exchange_info_lock:
+        if now >= _exchange_info_cache["expires_at"]:
+            try:
+                response = requests.get(
+                    "https://fapi.binance.com/fapi/v1/exchangeInfo", timeout=8
+                )
+                response.raise_for_status()
+                payload = response.json()
+                symbols = {}
+                for item in payload.get("symbols", []):
+                    price_filter = next(
+                        (f for f in item.get("filters", []) if f.get("filterType") == "PRICE_FILTER"),
+                        None,
+                    )
+                    if price_filter and price_filter.get("tickSize"):
+                        symbols[item["symbol"]] = {
+                            "tick_size": Decimal(price_filter["tickSize"]),
+                            "status": item.get("status"),
+                        }
+                _exchange_info_cache["symbols"] = symbols
+                _exchange_info_cache["expires_at"] = now + EXCHANGE_INFO_TTL_SECONDS
+            except (requests.RequestException, ValueError, KeyError, InvalidOperation) as exc:
+                raise ValueError("could not retrieve Binance symbol price rules") from exc
+
+        rules = _exchange_info_cache["symbols"].get(symbol)
+        if rules is None:
+            raise ValueError("ticker is not a listed Binance USD-M futures symbol")
+        if rules["status"] != "TRADING":
+            raise ValueError("Binance futures symbol is not currently trading")
+        return rules
+
+
+def price_to_tick(value, tick_size, rounding=ROUND_HALF_UP):
+    value = Decimal(str(value))
+    tick_size = Decimal(str(tick_size))
+    if not value.is_finite() or value <= 0 or not tick_size.is_finite() or tick_size <= 0:
+        raise ValueError("invalid price or tick size")
+    ticks = (value / tick_size).to_integral_value(rounding=rounding)
+    return format(ticks * tick_size, "f")
+
 
 @app.get("/health")
 def health():
