@@ -12,25 +12,29 @@
 
 Keep `{{ticker}}` dynamic. Do not hardcode ICPUSDT or another pair in the alert JSON. The Pine script substitutes the chart's pair into its signal text, for example `#ICP/USDT` and `/close ICP/USDT`, or `#BTC/USDT` and `/close BTC/USDT`.
 
-## Cornix market-entry mode
+## Cornix First Entry as Market configuration
 
-The relay defaults to `CORNIX_ENTRY_MODE=MARKET`. In this mode, entry alerts render `Entry: Market` for Cornix; the relay still calculates tick-valid TP/SL prices from the TradingView order-fill price. Set `CORNIX_ENTRY_MODE=LIMIT` only if you intentionally want the rounded numeric entry price.
+Keep the signal's `Entry` field numeric and tick-valid. Cornix uses that first entry target as the reference price for its **First Entry as Market** feature; do not send the literal text `Entry: Market`.
 
-In Cornix, edit the Signals Bot and set **First Entry as Market** to **Personal** (enabled), rather than Off. Review and save the bot settings. This is a separate Cornix-side setting; changing the relay alone does not change the bot configuration.
+In the Cornix Signals Bot, set:
+- **First Entry as Market:** Personal (enabled)
+- **Maximum Price Cap:** choose a small tested cap (start with 0.20% for fast signals)
+- **When to Activate:** Immediately for fast signals that can close before the original entry target is touched
 
-**Important execution caveat:** Market entry means Cornix fills at the live market price, which can differ from TradingView's simulated fill. The numeric TP/SL levels in this relay remain calculated from TradingView's fill price, not Cornix's actual fill. Verify the difference in Demo before live use; this relay does not receive Cornix fill callbacks or reconcile positions.
+This Cornix feature is not a true exchange market order. It progressively adjusts the first entry limit price within the configured range until filled or until the cap is reached. After the cap is reached, an unfilled order can remain open until filled or canceled.
+
+The relay keeps the numeric entry rounded to the Binance symbol's `PRICE_FILTER.tickSize`. TP/SL are also rounded to valid ticks. The relay does not receive Cornix fill callbacks, so TP/SL remain calculated from TradingView's simulated order-fill price rather than Cornix's actual average fill. Verify that difference in Demo before live use.
 
 ## Multi-pair behaviour
 
 The relay accepts valid TradingView chart tickers such as `ICPUSDT.P`, `BTCUSDT.P`, `ETHUSDT.P`, `SOLUSDT.P`, and their non-suffixed forms. It no longer has an ICP-only allowlist.
 
-For entry messages (`WCC_LONG` / `WCC_SHORT`), the relay fills `{entry}`, `{tp}`, `{sl}`, `{leverage}`, and `{margin}` in the Pine-generated alert template. By default `{entry}` becomes `Market`; TP/SL remain Binance tick-size formatted. Set `CORNIX_ENTRY_MODE=LIMIT` to restore a numeric entry. For exit messages (`WCC_CLOSE_LONG` / `WCC_CLOSE_SHORT`), it forwards the already-substituted `/close BASE/QUOTE` command.
+For entry messages (`WCC_LONG` / `WCC_SHORT`), the relay fills `{entry}`, `{tp}`, `{sl}`, `{leverage}`, and `{margin}` in the Pine-generated alert template. `{entry}`, `{tp}`, and `{sl}` remain numeric and are formatted to Binance's tick size for every listed pair. For exit messages (`WCC_CLOSE_LONG` / `WCC_CLOSE_SHORT`), it forwards the already-substituted `/close BASE/QUOTE` command.
 
 ## Required environment variables
 
 - `TELEGRAM_BOT_TOKEN`
 - `TELEGRAM_CHAT_ID`
-- `CORNIX_ENTRY_MODE` (optional; defaults to `MARKET`; allowed values: `MARKET`, `LIMIT`)
 
 ## Operational notes
 
