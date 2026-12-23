@@ -22,13 +22,6 @@ _exchange_info_lock = threading.Lock()
 _exchange_info_cache = {"expires_at": 0.0, "symbols": {}}
 EXCHANGE_INFO_TTL_SECONDS = 3600
 
-# Cornix entry execution mode. MARKET tells Cornix to enter immediately;
-# LIMIT preserves the tick-rounded TradingView entry price.
-CORNIX_ENTRY_MODE = os.getenv("CORNIX_ENTRY_MODE", "MARKET").strip().upper()
-if CORNIX_ENTRY_MODE not in ("MARKET", "LIMIT"):
-    raise RuntimeError("CORNIX_ENTRY_MODE must be MARKET or LIMIT")
-
-
 def get_binance_symbol_rules(ticker):
     symbol = ticker.removesuffix(".P")
     now = time.monotonic()
@@ -132,7 +125,7 @@ def decode(data):
         Decimal("1") - Decimal(str(direction)) * Decimal(str(stop_loss_pct)) / Decimal("100")
     )
     values = {
-        "entry": "Market" if CORNIX_ENTRY_MODE == "MARKET" else price_to_tick(price, tick_size, ROUND_HALF_UP),
+        "entry": price_to_tick(price, tick_size, ROUND_HALF_UP),
         "tp": price_to_tick(raw_tp, tick_size, ROUND_CEILING if direction == 1 else ROUND_FLOOR),
         "sl": price_to_tick(raw_sl, tick_size, ROUND_FLOOR if direction == 1 else ROUND_CEILING),
         "leverage": str(leverage_int),
