@@ -1,0 +1,72 @@
+import unittest
+from decimal import Decimal
+from unittest.mock import patch
+
+import app as relay
+
+
+class RelayDecodeTests(unittest.TestCase):
+    def test_close_command_is_pair_scoped_and_preserved(self):
+        decoded = relay.decode({
+            "ticker": "BTCUSDT.P",
+            "message": "WCC_CLOSE_LONG|/close BTC/USDT",
+        })
+        self.assertEqual(decoded, {
+            "kind": "WCC_CLOSE_LONG",
+            "text": "/close BTC/USDT",
+        })
+
+    def test_close_command_cannot_target_another_pair(self):
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            relay.decode({
+                "ticker": "BTCUSDT.P",
+                "message": "WCC_CLOSE_LONG|/close ETH/USDT",
+            })
+
+    def test_entry_prices_are_tick_aligned_and_tildes_become_real_lines(self):
+        payload = {
+            "ticker": "BTCUSDT.P",
+            "price": "100",
+            "message": (
+                "WCC_LONG|50|30|10|Isolated|1|"
+                "Pair: #BTC/USDT~Entry: {entry}~TP: {tp}~SL: {sl}~"
+                "Leverage: {leverage}~Margin: {margin}"
+            ),
+        }
+        rules = {"tick_size": Decimal("0.01"), "status": "TRADING"}
+        with patch.object(relay, "get_binance_symbol_rules", return_value=rules):
+            decoded = relay.decode(payload)
+
+        self.assertEqual(decoded["kind"], "WCC_LONG")
+        self.assertEqual(
+            decoded["text"],
+            "Pair: #BTC/USDT\nEntry: 100.00\nTP: 150.00\nSL: 70.00"
+            "\nLeverage: 10\nMargin: Isolated",
+        )
+        self.assertNotIn("\\n", decoded["text"])
+
+    def test_webhook_acknowledges_without_waiting_for_telegram(self):
+        payload = {
+            "ticker": "BTCUSDT.P",
+            "price": "100",
+            "time": "2026-12-24T00:00:00Z",
+            "order_id": "close-test-1",
+            "message": "WCC_CLOSE_LONG|/close BTC/USDT",
+        }
+        key = relay.event_key(payload)
+        try:
+            with patch.object(relay.delivery_queue, "put") as enqueue:
+                response = relay.app.test_client().post("/webhook", json=payload)
+                self.assertEqual(response.status_code, 202)
+                self.assertTrue(response.get_json()["queued"])
+                enqueue.assert_called_once()
+                duplicate = relay.app.test_client().post("/webhook", json=payload)
+                self.assertEqual(duplicate.status_code, 200)
+                self.assertTrue(duplicate.get_json()["duplicate"])
+        finally:
+            with relay.state_lock:
+                relay.pending.discard(key)
+
+
+if __name__ == "__main__":
+    unittest.main()

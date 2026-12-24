@@ -69,7 +69,8 @@ def price_to_tick(value, tick_size, rounding=ROUND_HALF_UP):
     if not value.is_finite() or value <= 0 or not tick_size.is_finite() or tick_size <= 0:
         raise ValueError("invalid price or tick size")
     ticks = (value / tick_size).to_integral_value(rounding=rounding)
-    return format(ticks * tick_size, "f")
+    rounded_value = (ticks * tick_size).quantize(tick_size)
+    return format(rounded_value, "f")
 
 def decode(data):
     ticker = data.get("ticker")
@@ -133,7 +134,7 @@ def decode(data):
     }
     for key, value in values.items():
         template = template.replace("{" + key + "}", value)
-    return {"kind": kind, "text": template.replace("~", "\\n")}
+    return {"kind": kind, "text": template.replace("~", "\n")}
 
 def telegram_send(text):
     payload = {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text}
@@ -162,10 +163,9 @@ def deliver_event(item):
         # Retry transient Telegram/network failures without making TradingView
         # wait for Telegram's response.
         if kind in ("WCC_LONG", "WCC_SHORT"):
-            message_id = None
             for attempt in range(3):
                 try:
-                    message_id = telegram_send(item["decoded"]["text"])
+                    telegram_send(item["decoded"]["text"])
                     break
                 except (requests.RequestException, ValueError, KeyError, RuntimeError) as exc:
                     if attempt == 2:
@@ -173,9 +173,7 @@ def deliver_event(item):
                     logger.warning("Telegram entry delivery attempt %s failed: %s", attempt + 1, exc)
                     time.sleep(0.5 * (2 ** attempt))
             direction = "LONG" if kind == "WCC_LONG" else "SHORT"
-            with state_lock:
-                active_signal_messages[(symbol, direction)] = message_id
-            logger.info("Entry delivered: %s %s telegram_message_id=%s", symbol, direction, message_id)
+            logger.info("Entry delivered: %s %s", symbol, direction)
 
         else:
             # Symbol-scoped Cornix close; other pairs are unaffected.
