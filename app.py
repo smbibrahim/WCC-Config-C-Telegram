@@ -29,6 +29,16 @@ _exchange_info_cache = {"expires_at": 0.0, "symbols": {}}
 def normalize_symbol(ticker):
     return ticker.removesuffix(".P")
 
+
+def cornix_symbol_from_ticker(ticker):
+    """Convert a TradingView/Binance symbol such as BTCUSDT.P to BTC/USDT."""
+    symbol = normalize_symbol(ticker)
+    quote_assets = ("USDT", "USDC", "BUSD", "FDUSD", "TUSD", "BTC", "ETH", "BNB")
+    for quote in sorted(quote_assets, key=len, reverse=True):
+        if symbol.endswith(quote) and len(symbol) > len(quote):
+            return f"{symbol[:-len(quote)]}/{quote}"
+    raise ValueError("cannot resolve TradingView ticker to a Cornix base/quote symbol")
+
 def get_binance_symbol_rules(ticker):
     symbol = normalize_symbol(ticker)
     now = time.monotonic()
@@ -85,15 +95,19 @@ def decode(data):
         parts = message.split("|", 1)
         if len(parts) != 2 or not parts[1].strip():
             raise ValueError("invalid close message")
-        # Preserve the symbol-scoped Cornix command, e.g. /close BTC/USDT.
-        # Validate it matches the TradingView chart symbol.
+        # Pine uses the Cornix placeholder /close {{SYMBOL}} for both
+        # long and short exits. Resolve it from TradingView's webhook ticker;
+        # only the final symbol-scoped Cornix command is forwarded to Telegram.
         command = parts[1].replace("~", chr(10)).strip()
         command_parts = command.split()
         if len(command_parts) != 2 or command_parts[0] != "/close":
             raise ValueError("invalid symbol-specific close command")
-        if command_parts[1].replace("/", "") != normalize_symbol(ticker):
+
+        requested_symbol = command_parts[1]
+        expected_symbol = cornix_symbol_from_ticker(ticker)
+        if requested_symbol != "{{SYMBOL}}" and requested_symbol.replace("/", "") != normalize_symbol(ticker):
             raise ValueError("close command symbol does not match TradingView ticker")
-        return {"kind": kind, "text": command}
+        return {"kind": kind, "text": f"/close {expected_symbol}"}
 
     if kind not in ("WCC_LONG", "WCC_SHORT"):
         raise ValueError("unsupported signal")
