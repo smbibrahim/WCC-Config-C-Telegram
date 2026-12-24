@@ -20,11 +20,6 @@ delivery_queue = Queue()
 state_lock = threading.Lock()
 seen = {}
 pending = set()
-# Telegram message IDs for the currently active signal, keyed by normalized
-# Binance symbol and direction. This is deliberately fail-closed: if the
-# mapping is unavailable, never fall back to /close SYMBOL (which is global
-# for every active signal of that symbol in the Cornix channel).
-active_signal_messages = {}
 
 TICKER_RE = re.compile(r"^[A-Z0-9]{2,30}(?:[.][A-Z0-9]{1,5})?$")
 EXCHANGE_INFO_TTL_SECONDS = 3600
@@ -89,9 +84,15 @@ def decode(data):
         parts = message.split("|", 1)
         if len(parts) != 2 or not parts[1].strip():
             raise ValueError("invalid close message")
-        # Keep the supplied close command as a payload for parsing, but the
-        # worker sends /close as a reply to the exact original signal message.
-        return {"kind": kind, "text": parts[1].replace("~", "\\n")}
+        # Preserve the symbol-scoped Cornix command, e.g. /close BTC/USDT.
+        # Validate it matches the TradingView chart symbol.
+        command = parts[1].replace("~", chr(10)).strip()
+        command_parts = command.split()
+        if len(command_parts) != 2 or command_parts[0] != "/close":
+            raise ValueError("invalid symbol-specific close command")
+        if command_parts[1].replace("/", "") != normalize_symbol(ticker):
+            raise ValueError("close command symbol does not match TradingView ticker")
+        return {"kind": kind, "text": command}
 
     if kind not in ("WCC_LONG", "WCC_SHORT"):
         raise ValueError("unsupported signal")
@@ -134,11 +135,8 @@ def decode(data):
         template = template.replace("{" + key + "}", value)
     return {"kind": kind, "text": template.replace("~", "\\n")}
 
-def telegram_send(text, reply_to_message_id=None):
+def telegram_send(text):
     payload = {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text}
-    if reply_to_message_id is not None:
-        payload["reply_to_message_id"] = reply_to_message_id
-        payload["allow_sending_without_reply"] = False
     response = requests.post(
         "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/sendMessage",
         json=payload,
@@ -180,34 +178,17 @@ def deliver_event(item):
             logger.info("Entry delivered: %s %s telegram_message_id=%s", symbol, direction, message_id)
 
         else:
-            direction = "LONG" if kind == "WCC_CLOSE_LONG" else "SHORT"
-            map_key = (symbol, direction)
-            with state_lock:
-                reply_to = active_signal_messages.get(map_key)
-            if reply_to is None:
-                # Never use /close SYMBOL here: Cornix documents that as a
-                # global close for every active signal of that symbol.
-                raise RuntimeError(
-                    "no stored Cornix signal message ID for %s %s; refusing unsafe global close" %
-                    (symbol, direction)
-                )
-
-            close_message_id = None
+            # Symbol-scoped Cornix close; other pairs are unaffected.
             for attempt in range(3):
                 try:
-                    close_message_id = telegram_send("/close", reply_to_message_id=reply_to)
+                    telegram_send(item["decoded"]["text"])
                     break
                 except (requests.RequestException, ValueError, KeyError, RuntimeError) as exc:
                     if attempt == 2:
                         raise
                     logger.warning("Telegram close delivery attempt %s failed: %s", attempt + 1, exc)
                     time.sleep(0.5 * (2 ** attempt))
-            with state_lock:
-                active_signal_messages.pop(map_key, None)
-            logger.info(
-                "Specific Cornix signal close delivered: %s %s reply_to=%s close_message_id=%s",
-                symbol, direction, reply_to, close_message_id,
-            )
+            logger.info("Symbol-specific close delivered: %s command=%s", symbol, item["decoded"]["text"])
 
         with state_lock:
             pending.discard(key)
