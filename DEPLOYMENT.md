@@ -46,3 +46,11 @@ For entry messages (`WCC_LONG` / `WCC_SHORT`), the relay fills `{entry}`, `{tp}`
 - Set the Cornix order amount separately; the WCC alert payload does not transmit the Pine strategy's 10% equity sizing.
 - Test every pair and both entry/exit directions in demo before enabling live execution.
 - Create a separate TradingView alert for each chart symbol; the strategy code itself can be the same across charts.
+
+
+## Alert delivery and verification
+
+- Entry and symbol-scoped close alerts are validated, then placed on one FIFO in-memory queue. The webhook responds with HTTP 202 immediately; Telegram delivery runs asynchronously, with up to three attempts for transient failures.
+- The relay converts the Pine template's `~` separators into actual line breaks. Entry, TP and SL values are rounded to the Binance symbol's tick size and formatted to that precision.
+- The queue and duplicate-suppression state are in memory. A service restart can discard events that were accepted but not yet delivered, and the deduplication window resets after a restart. Check Render application logs for delivery failures.
+- Before live trading, run a controlled demo entry and matching close for each pair. Confirm the Telegram text, Cornix order creation, pair-only close behaviour, and the actual Cornix fill versus the TradingView reference price.
