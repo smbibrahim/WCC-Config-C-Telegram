@@ -69,7 +69,8 @@ def price_to_tick(value, tick_size, rounding=ROUND_HALF_UP):
     if not value.is_finite() or value <= 0 or not tick_size.is_finite() or tick_size <= 0:
         raise ValueError("invalid price or tick size")
     ticks = (value / tick_size).to_integral_value(rounding=rounding)
-    return format(ticks * tick_size, "f")
+    rounded_value = (ticks * tick_size).quantize(tick_size)
+    return format(rounded_value, "f")
 
 def decode(data):
     ticker = data.get("ticker")
