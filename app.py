@@ -5,7 +5,7 @@ import re
 import threading
 import time
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
-from queue import Queue, Empty
+from queue import Queue
 
 import requests
 from flask import Flask, jsonify, request
