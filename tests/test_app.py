@@ -16,11 +16,38 @@ class RelayDecodeTests(unittest.TestCase):
             "text": "/close BTC/USDT",
         })
 
+    def test_close_placeholder_resolves_for_long_exit(self):
+        decoded = relay.decode({
+            "ticker": "BTCUSDT.P",
+            "message": "WCC_CLOSE_LONG|/close {{SYMBOL}}",
+        })
+        self.assertEqual(decoded, {
+            "kind": "WCC_CLOSE_LONG",
+            "text": "/close BTC/USDT",
+        })
+
+    def test_close_placeholder_resolves_for_short_exit(self):
+        decoded = relay.decode({
+            "ticker": "FARTCOINUSDT.P",
+            "message": "WCC_CLOSE_SHORT|/close {{SYMBOL}}",
+        })
+        self.assertEqual(decoded, {
+            "kind": "WCC_CLOSE_SHORT",
+            "text": "/close FARTCOIN/USDT",
+        })
+
     def test_close_command_cannot_target_another_pair(self):
         with self.assertRaisesRegex(ValueError, "does not match"):
             relay.decode({
                 "ticker": "BTCUSDT.P",
                 "message": "WCC_CLOSE_LONG|/close ETH/USDT",
+            })
+
+    def test_close_placeholder_rejects_unresolvable_ticker(self):
+        with self.assertRaisesRegex(ValueError, "cannot resolve"):
+            relay.decode({
+                "ticker": "UNKNOWNPAIR",
+                "message": "WCC_CLOSE_SHORT|/close {{SYMBOL}}",
             })
 
     def test_entry_prices_are_tick_aligned_and_tildes_become_real_lines(self):
