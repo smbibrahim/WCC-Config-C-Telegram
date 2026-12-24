@@ -133,7 +133,7 @@ def decode(data):
     }
     for key, value in values.items():
         template = template.replace("{" + key + "}", value)
-    return {"kind": kind, "text": template.replace("~", "\\n")}
+    return {"kind": kind, "text": template.replace("~", "\n")}
 
 def telegram_send(text):
     payload = {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text}
@@ -173,9 +173,7 @@ def deliver_event(item):
                     logger.warning("Telegram entry delivery attempt %s failed: %s", attempt + 1, exc)
                     time.sleep(0.5 * (2 ** attempt))
             direction = "LONG" if kind == "WCC_LONG" else "SHORT"
-            with state_lock:
-                active_signal_messages[(symbol, direction)] = message_id
-            logger.info("Entry delivered: %s %s telegram_message_id=%s", symbol, direction, message_id)
+            logger.info("Entry delivered: %s %s", symbol, direction)
 
         else:
             # Symbol-scoped Cornix close; other pairs are unaffected.
