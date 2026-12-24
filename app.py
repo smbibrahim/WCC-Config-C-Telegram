@@ -162,10 +162,9 @@ def deliver_event(item):
         # Retry transient Telegram/network failures without making TradingView
         # wait for Telegram's response.
         if kind in ("WCC_LONG", "WCC_SHORT"):
-            message_id = None
             for attempt in range(3):
                 try:
-                    message_id = telegram_send(item["decoded"]["text"])
+                    telegram_send(item["decoded"]["text"])
                     break
                 except (requests.RequestException, ValueError, KeyError, RuntimeError) as exc:
                     if attempt == 2:
