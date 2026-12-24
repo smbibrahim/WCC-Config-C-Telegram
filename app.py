@@ -26,7 +26,7 @@ pending = set()
 # for every active signal of that symbol in the Cornix channel).
 active_signal_messages = {}
 
-TICKER_RE = re.compile(r"^[A-Z0-9]{2,30}(?:\\.[A-Z0-9]{1,5})?$")
+TICKER_RE = re.compile(r"^[A-Z0-9]{2,30}(?:[.][A-Z0-9]{1,5})?$")
 EXCHANGE_INFO_TTL_SECONDS = 3600
 _exchange_info_lock = threading.Lock()
 _exchange_info_cache = {"expires_at": 0.0, "symbols": {}}
