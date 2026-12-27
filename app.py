@@ -18,7 +18,7 @@ logger = logging.getLogger("wcc-relay")
 
 # TradingView webhook acceptance is kept separate from Telegram delivery.
 # A single FIFO worker preserves entry -> close -> reverse-entry ordering.
-DB_PATH = os.getenv("WCC_DB_PATH", "/var/data/wcc.sqlite3" if os.path.ismount("/var/data") else "/tmp/wcc.sqlite3")
+DB_PATH = "/tmp/wcc-config-c-v2.sqlite3"
 WORKERS = 3
 
 TICKER_RE = re.compile(r"^[A-Z0-9]{2,30}(?:[.][A-Z0-9]{1,5})?$")
@@ -305,9 +305,7 @@ def webhook():
     return (jsonify(ok=True,queued=True),202) if inserted else (jsonify(ok=True,duplicate=True),200)
 
 if os.getenv("WCC_DISABLE_WORKERS") != "1":
-    # Fail closed on Render rather than claim persistence on ephemeral storage.
-    if os.getenv("RENDER") == "true" and not os.path.ismount("/var/data"):
-        raise RuntimeError("WCC V2 requires a persistent Render disk at /var/data")
+    logger.info("WCC V2 using ephemeral SQLite; redeploys may clear queued alerts and duplicate history")
     init_db()
     for n in range(WORKERS):
         threading.Thread(target=worker,name=f"wcc-worker-{n}",daemon=True).start()
