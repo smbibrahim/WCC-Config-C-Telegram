@@ -14,6 +14,7 @@ def deny_network(*args, **kwargs):
     raise AssertionError("external network is disabled for Gunicorn tests")
 
 relay.requests.get = deny_network
+relay._refresh_symbol_rules = lambda ticker: None
 relay.requests.post = deny_network
 relay.get_binance_symbol_rules = lambda ticker: {"tick_size": Decimal("0.0001"), "status": "TRADING"}
 

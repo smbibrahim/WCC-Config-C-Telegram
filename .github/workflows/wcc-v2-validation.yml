@@ -2,6 +2,8 @@ name: WCC relay validation
 on:
   push:
     branches: [wcc-config-c-v2-reliability]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 jobs:
   offline-tests:
@@ -16,3 +18,4 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -r requirements.txt
       - run: python -m unittest -v test_relay.py test_gunicorn.py
+      - run: python -m unittest discover -s tests -v

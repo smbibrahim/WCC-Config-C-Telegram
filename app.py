@@ -17,7 +17,7 @@ logger = logging.getLogger("wcc-relay")
 
 # TradingView webhook acceptance is kept separate from Telegram delivery.
 # Workers preserve entry -> close -> reverse-entry ordering within each symbol.
-WORKERS = 3
+WORKERS = 4  # three general workers plus one reserved for eligible closes
 MAX_PENDING = 4096
 MAX_HISTORY = 20000
 DEDUP_TTL_SECONDS = 86400
@@ -39,6 +39,33 @@ TICKER_RE = re.compile(r"^[A-Z0-9]{2,30}(?:[.][A-Z0-9]{1,5})?$")
 EXCHANGE_INFO_TTL_SECONDS = 3600
 _exchange_info_lock = threading.Lock()
 _exchange_info_cache = {"expires_at": 0.0, "symbols": {}}
+_metadata_thread = None
+_metadata_ready = threading.Event()
+_metadata_wake = threading.Event()
+_http_local = threading.local()
+_latency_lock = threading.Lock()
+_latency = {name: deque(maxlen=2048) for name in ("ingress", "entry_total", "close_total", "queue", "decode", "telegram")}
+
+def record_latency(name, milliseconds):
+    with _latency_lock:
+        _latency[name].append(milliseconds)
+
+def latency_snapshot():
+    with _latency_lock:
+        samples = {name: list(values) for name, values in _latency.items()}
+    result = {}
+    for name, values in samples.items():
+        if not values:
+            result[name] = {"count": 0}
+            continue
+        values.sort()
+        n = len(values)
+        result[name] = {"count": n, "avg_ms": round(sum(values)/n, 3),
+                        "min_ms": round(values[0], 3), "max_ms": round(values[-1], 3),
+                        "p95_ms": round(values[(95*n+99)//100-1], 3),
+                        "p99_ms": round(values[(99*n+99)//100-1], 3)}
+    return result
+
 
 def normalize_symbol(ticker):
     return ticker.removesuffix(".P")
@@ -57,7 +84,7 @@ class MetadataUnavailable(ValueError):
     pass
 
 
-def get_binance_symbol_rules(ticker):
+def _refresh_symbol_rules(ticker):
     symbol = normalize_symbol(ticker)
     now = time.monotonic()
     with _exchange_info_lock:
@@ -85,6 +112,7 @@ def get_binance_symbol_rules(ticker):
                     _exchange_info_cache.update(symbols=symbols,
                         expires_at=time.monotonic() + EXCHANGE_INFO_TTL_SECONDS,
                         verified_at=time.monotonic())
+                    _metadata_ready.set()
                     break
                 except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError, InvalidOperation) as exc:
                     status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -104,6 +132,38 @@ def get_binance_symbol_rules(ticker):
         if rules["status"] != "TRADING":
             raise ValueError("Binance futures symbol is not currently trading")
         return rules
+
+def metadata_worker():
+    while True:
+        try:
+            _refresh_symbol_rules("BTCUSDT")
+        except Exception as exc:
+            logger.warning("Background Binance refresh unavailable reason=%s", type(exc).__name__)
+        # Retry a cold or expired cache every 10 seconds; otherwise refresh at TTL.
+        delay = max(10, _exchange_info_cache["expires_at"] - time.monotonic())
+        _metadata_wake.wait(delay)
+        _metadata_wake.clear()
+
+
+def get_binance_symbol_rules(ticker):
+    # Offline callers retain the synchronous refresh path. In the serving worker
+    # network I/O is confined to the dedicated metadata thread.
+    if _metadata_thread is None:
+        return _refresh_symbol_rules(ticker)
+    if not _metadata_ready.is_set():
+        _metadata_wake.set()
+        # Cold start only: bounded wait, without holding the queue lock.
+        _metadata_ready.wait(17)
+    cache = _exchange_info_cache.copy()
+    verified = cache.get("verified_at")
+    if verified is None or time.monotonic() - verified > 86400:
+        raise MetadataUnavailable("Binance metadata unavailable: no recent verified snapshot")
+    rules = cache["symbols"].get(normalize_symbol(ticker))
+    if rules is None:
+        raise ValueError("ticker is not a listed Binance USD-M futures symbol")
+    if rules["status"] != "TRADING":
+        raise ValueError("Binance futures symbol is not currently trading")
+    return rules
 
 def price_to_tick(value, tick_size, rounding=ROUND_HALF_UP):
     value = Decimal(str(value))
@@ -230,15 +290,16 @@ def enqueue(data):
         _queue_lock.notify_all()
         return key, True
 
-def claim(wait=False):
+def claim(wait=False, close_only=False):
     with _queue_lock:
         while True:
             # Only the oldest unresolved event per pair can be claimed.
             heads = (_events[q[0]] for q in _pending_by_symbol.values() if q)
-            row = min((r for r in heads if r["status"] == "queued"),
+            row = min((r for r in heads if r["status"] == "queued" and (not close_only or r["kind"].startswith("WCC_CLOSE"))),
                       key=lambda r: r["seq"], default=None)
             if row is not None:
                 row["status"] = "sending"
+                record_latency("queue", (time.monotonic()-row["received"])*1000)
                 return dict(row)
             if not wait:
                 return None
@@ -262,6 +323,8 @@ def finish(row, status, detail=None, message_id=None, release=False):
         # Failed or ambiguous events block later same-symbol alerts. Operator
         # must reconcile actual positions; never silently reorder or replay.
         _queue_lock.notify_all()
+    if status == "sent":
+        record_latency("close_total" if row["kind"].startswith("WCC_CLOSE") else "entry_total", (time.monotonic()-row["received"])*1000)
     logger.info("event=%s symbol=%s kind=%s status=%s message_id=%s latency_ms=%.1f reason=%s",
                 row["event_id"][:16], row["symbol"], row["kind"], status, message_id,
                 (time.monotonic()-row["received"])*1000, detail or "-")
@@ -269,12 +332,17 @@ def finish(row, status, detail=None, message_id=None, release=False):
 class DeliveryUncertain(Exception):
     pass
 
+def telegram_session():
+    if not hasattr(_http_local, "session"):
+        _http_local.session = requests.Session()
+    return _http_local.session
+
 def telegram_send(text):
     payload = {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text}
     url = "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/sendMessage"
     for attempt in range(3):
         try:
-            response = requests.post(url, json=payload, timeout=5)
+            response = telegram_session().post(url, json=payload, timeout=5)
         except requests.RequestException:
             # Do not retry a possibly accepted send.
             raise DeliveryUncertain("Telegram transport outcome unknown") from None
@@ -300,6 +368,7 @@ def telegram_send(text):
             raise DeliveryUncertain("Telegram acknowledgement invalid") from None
 
 def process(row):
+    decode_start = time.monotonic()
     try:
         data = json.loads(row["payload"])
         # Explicit reversal detection is informational only: no Cornix fill
@@ -308,6 +377,7 @@ def process(row):
         if (prev,row["kind"]) in (("long","WCC_SHORT"),("short","WCC_LONG")):
             logger.warning("explicit reversal event=%s; Cornix reversal must be configured and verified",row["event_id"][:16])
         decoded = decode(data)
+        record_latency("decode", (time.monotonic()-decode_start)*1000)
     except Exception as exc:
         # No Telegram request has occurred. Only rejected entries can be released;
         # ambiguous delivery or a failed close still requires reconciliation.
@@ -319,16 +389,18 @@ def process(row):
         finish(row,"failed",reason,release=row["kind"] in ("WCC_LONG","WCC_SHORT"))
         return
     try:
+        send_start = time.monotonic()
         message_id = telegram_send(decoded["text"])
+        record_latency("telegram", (time.monotonic()-send_start)*1000)
         finish(row,"sent",message_id=message_id)
     except DeliveryUncertain:
         finish(row,"uncertain","Telegram outcome unknown; manual reconciliation required")
     except Exception:
         finish(row,"failed","Telegram delivery rejected or unavailable")
 
-def worker():
+def worker(close_only=False):
     while True:
-        row = claim(wait=True)
+        row = claim(wait=True, close_only=close_only)
         try:
             process(row)
         except Exception:
@@ -339,7 +411,7 @@ def worker():
 
 def start_delivery_workers():
     """Start only in the serving process, never while importing the module."""
-    global _worker_pid
+    global _worker_pid, _metadata_thread
     if not _queue_ready:
         return False
     # Unit tests explicitly opt out of delivery; no production env flag can
@@ -350,16 +422,19 @@ def start_delivery_workers():
     with _worker_start_lock:
         if _worker_pid is None:
             _worker_pid = pid
+            _metadata_thread = threading.Thread(target=metadata_worker, name="wcc-metadata", daemon=True)
+            _metadata_thread.start()
             for n in range(WORKERS):
-                thread = threading.Thread(target=worker, name=f"wcc-worker-{n}", daemon=True)
+                thread = threading.Thread(target=worker, args=(n == WORKERS-1,), name=f"wcc-worker-{n}", daemon=True)
                 _delivery_threads.append(thread)
                 thread.start()
-            logger.info("WCC V2.3 delivery workers started pid=%d count=%d; restart clears queue and dedup history",
+            logger.info("WCC V2.4 delivery workers started pid=%d count=%d; restart clears queue and dedup history",
                         pid, len(_delivery_threads))
         # A pre-fork thread copied into a child is not an active worker.
         # Refuse readiness instead of accepting alerts into a dead queue.
         return (_worker_pid == pid and len(_delivery_threads) == WORKERS
-                and all(t.is_alive() for t in _delivery_threads))
+                and all(t.is_alive() for t in _delivery_threads)
+                and _metadata_thread is not None and _metadata_thread.is_alive())
 
 @app.get("/")
 @app.get("/health")
@@ -381,7 +456,10 @@ def queue_status():
                    failed=counts["failed"], uncertain=counts["uncertain"],
                    sent=counts["sent"], blocked_pairs=blocked,
                    delivery_workers=sum(t.is_alive() for t in _delivery_threads),
-                   process_id=os.getpid()), 200
+                   process_id=os.getpid(), latency_ms=latency_snapshot(),
+                   metadata_symbols=len(_exchange_info_cache["symbols"]),
+                   metadata_age_seconds=round(time.monotonic()-_exchange_info_cache["verified_at"], 1) if "verified_at" in _exchange_info_cache else None,
+                   metadata_ready=_metadata_ready.is_set()), 200
 
 def _log_rejection(data, reason):
     # Identify rejected alerts without logging user-controlled free-form text.
@@ -396,6 +474,7 @@ def _log_rejection(data, reason):
 
 @app.post("/webhook")
 def webhook():
+    ingress_start = time.monotonic()
     data = None
     try:
         data = json.loads(request.get_data(), parse_float=Decimal)
@@ -413,6 +492,7 @@ def webhook():
         return jsonify(error="queue capacity reached"),503
     logger.info("webhook event=%s ticker=%s kind=%s duplicate=%s",key[:16],data["ticker"],
                 data["message"].split("|", 1)[0],not inserted)
+    record_latency("ingress", (time.monotonic()-ingress_start)*1000)
     return (jsonify(ok=True,queued=True),202) if inserted else (jsonify(ok=True,duplicate=True),200)
 
 # Worker initialization is handled by gunicorn.conf.py after fork, or by the first

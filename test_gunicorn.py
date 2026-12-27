@@ -57,7 +57,7 @@ class GunicornIntegrationTests(unittest.TestCase):
                     else:
                         self.fail("Gunicorn readiness timed out: " + log.read_text())
                     _, initial = http("/status")
-                    self.assertEqual(initial["delivery_workers"], 3)
+                    self.assertEqual(initial["delivery_workers"], 4)
                     self.assertNotEqual(initial["process_id"], proc.pid)
                     entry = {"ticker":"ICNTUSDT.P","price":"0.2274","time":"2026-12-27T06:00:09Z",
                              "order_id":"Basket Short","message":"WCC_SHORT|50|30|10|Isolated|1|#{{SYMBOL}}~Exchanges: Binance Futures~Signal Type: Regular (Short)~Leverage: {margin} {leverage}x~Entry: {entry}~Take-Profit Targets:~1) {tp}~Stop Targets:~1) {sl}"}
