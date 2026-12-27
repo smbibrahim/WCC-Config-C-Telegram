@@ -1,13 +1,12 @@
 import logging
 import hashlib
 import json
-import sqlite3
+from collections import Counter, deque
 import os
 import re
 import threading
 import time
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
-from contextlib import closing
 
 import requests
 from flask import Flask, jsonify, request
@@ -18,10 +17,20 @@ logger = logging.getLogger("wcc-relay")
 
 # TradingView webhook acceptance is kept separate from Telegram delivery.
 # Workers preserve entry -> close -> reverse-entry ordering within each symbol.
-DB_PATH = "/tmp/wcc-config-c-v2.sqlite3"
 WORKERS = 3
-IDLE_POLL_SECONDS = 0.25
-_database_ready = False
+MAX_PENDING = 4096
+MAX_HISTORY = 20000
+DEDUP_TTL_SECONDS = 86400
+app.config["MAX_CONTENT_LENGTH"] = 16384
+_queue_lock = threading.Condition()
+_events = {}
+_pending_by_symbol = {}
+_sent_history = deque()
+_next_seq = 0
+_queue_ready = True
+
+class QueueCapacityError(Exception):
+    pass
 
 TICKER_RE = re.compile(r"^[A-Z0-9]{2,30}(?:[.][A-Z0-9]{1,5})?$")
 EXCHANGE_INFO_TTL_SECONDS = 3600
@@ -161,28 +170,11 @@ def decode(data, validate_only=False):
     return {"kind": kind, "text": template.replace("~", "\n")}
 
 
-def connect():
-    db = sqlite3.connect(DB_PATH, timeout=1.0, isolation_level=None)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA busy_timeout=1000")
-    db.execute("PRAGMA synchronous=FULL")
-    return db
-
-def init_db():
-    global _database_ready
-    _database_ready = False
-    with closing(connect()) as db:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("""CREATE TABLE IF NOT EXISTS events (
-            seq INTEGER PRIMARY KEY, event_id TEXT UNIQUE NOT NULL,
-            symbol TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'queued', received REAL NOT NULL,
-            detail TEXT, telegram_id INTEGER)""")
-        db.execute("CREATE INDEX IF NOT EXISTS event_order ON events(symbol, seq, status)")
-        # A crash during an HTTP send cannot prove whether Telegram accepted it.
-        # Never automatically replay an ambiguous send, or later signals for that pair.
-        db.execute("UPDATE events SET status='uncertain', detail='Interrupted during processing; reconcile before replay' WHERE status='sending'")
-    _database_ready = True
+def _prune_sent(now):
+    # Called only with the condition lock held; never evict unresolved signals.
+    while _sent_history and now - _sent_history[0][0] >= DEDUP_TTL_SECONDS:
+        _, key = _sent_history.popleft()
+        _events.pop(key, None)
 
 def event_key(data):
     fields = [data[k] for k in ("ticker", "time", "order_id", "message", "price")]
@@ -196,31 +188,62 @@ def event_key(data):
     return hashlib.sha256(json.dumps(fields, separators=(",",":"), default=str).encode()).hexdigest()
 
 def enqueue(data):
+    global _next_seq
     kind = decode(data, validate_only=True)["kind"]
     key = event_key(data)
-    with closing(connect()) as db:
-        cur = db.execute("INSERT OR IGNORE INTO events(event_id,symbol,kind,payload,received) VALUES(?,?,?,?,?)",
-            (key, normalize_symbol(data["ticker"]), kind, json.dumps(data, default=str), time.time()))
-        return key, cur.rowcount == 1
+    symbol = normalize_symbol(data["ticker"])
+    payload = json.dumps(data, default=str)
+    with _queue_lock:
+        _prune_sent(time.monotonic())
+        if key in _events:
+            return key, False
+        pending_count = len(_events) - len(_sent_history)
+        if pending_count >= MAX_PENDING or len(_events) >= MAX_HISTORY:
+            raise QueueCapacityError("queue capacity reached")
+        _next_seq += 1
+        row = {"seq": _next_seq, "event_id": key, "symbol": symbol, "kind": kind,
+               "payload": payload, "status": "queued", "received": time.monotonic(),
+               "detail": None, "telegram_id": None}
+        _events[key] = row
+        _pending_by_symbol.setdefault(symbol, deque()).append(key)
+        _queue_lock.notify_all()
+        return key, True
 
-def claim():
-    with closing(connect()) as db:
-        db.execute("BEGIN IMMEDIATE")
-        row = db.execute("""SELECT * FROM events a WHERE status='queued' AND NOT EXISTS
-            (SELECT 1 FROM events b WHERE b.symbol=a.symbol AND b.seq<a.seq
-            AND b.status IN ('queued','sending','failed','uncertain')) ORDER BY seq LIMIT 1""").fetchone()
-        if row:
-            db.execute("UPDATE events SET status='sending' WHERE seq=?", (row["seq"],))
-        db.execute("COMMIT")
-        return row
+def claim(wait=False):
+    with _queue_lock:
+        while True:
+            # Only the oldest unresolved event per pair can be claimed.
+            heads = (_events[q[0]] for q in _pending_by_symbol.values() if q)
+            row = min((r for r in heads if r["status"] == "queued"),
+                      key=lambda r: r["seq"], default=None)
+            if row is not None:
+                row["status"] = "sending"
+                return dict(row)
+            if not wait:
+                return None
+            _queue_lock.wait()
 
 def finish(row, status, detail=None, message_id=None):
-    with closing(connect()) as db:
-        db.execute("UPDATE events SET status=?,detail=?,telegram_id=? WHERE seq=?",
-                   (status,detail,message_id,row["seq"]))
-    logger.info("event=%s symbol=%s kind=%s status=%s message_id=%s latency_ms=%.1f",
-                row["event_id"][:16],row["symbol"],row["kind"],status,message_id,
-                (time.time()-row["received"])*1000)
+    if status not in ("sent", "failed", "uncertain"):
+        raise ValueError("invalid delivery status")
+    with _queue_lock:
+        current = _events[row["event_id"]]
+        if current["status"] != "sending":
+            return
+        current.update(status=status, detail=detail, telegram_id=message_id)
+        current.pop("payload", None)
+        if status == "sent":
+            q = _pending_by_symbol[current["symbol"]]
+            q.popleft()
+            if not q:
+                del _pending_by_symbol[current["symbol"]]
+            _sent_history.append((time.monotonic(), row["event_id"]))
+        # Failed or ambiguous events block later same-symbol alerts. Operator
+        # must reconcile actual positions; never silently reorder or replay.
+        _queue_lock.notify_all()
+    logger.info("event=%s symbol=%s kind=%s status=%s message_id=%s latency_ms=%.1f reason=%s",
+                row["event_id"][:16], row["symbol"], row["kind"], status, message_id,
+                (time.monotonic()-row["received"])*1000, detail or "-")
 
 class DeliveryUncertain(Exception):
     pass
@@ -277,56 +300,65 @@ def process(row):
 
 def worker():
     while True:
+        row = claim(wait=True)
         try:
-            row = claim()
-            if row is None:
-                time.sleep(IDLE_POLL_SECONDS)
-            else:
-                process(row)
+            process(row)
         except Exception:
-            logger.error("Queue worker error; will retry polling")
-            time.sleep(1)
+            # Do not requeue: the network send may already have happened.
+            logger.error("Unexpected delivery exception event=%s symbol=%s kind=%s",
+                         row["event_id"][:16], row["symbol"], row["kind"])
+            finish(row, "uncertain", "Unexpected worker exception; reconcile before replay")
 
 @app.get("/")
 @app.get("/health")
 def health():
-    # Render's readiness probe must not contend with queue workers for SQLite.
-    # Only mark ready after schema initialization has succeeded.
-    if not _database_ready:
+    if not _queue_ready:
         return jsonify(ok=False), 503
     return jsonify(ok=True), 200
 
 @app.get("/status")
 def queue_status():
-    # Separate diagnostics retain the queue counts; a database failure is explicit.
-    if not _database_ready:
+    if not _queue_ready:
         return jsonify(ok=False, error="queue not initialized"), 503
-    try:
-        with closing(connect()) as db:
-            counts = dict(db.execute("SELECT status,count(*) FROM events GROUP BY status").fetchall())
-    except sqlite3.Error:
-        logger.error("Queue diagnostics unavailable")
-        return jsonify(ok=False, error="queue unavailable"), 503
-    return jsonify(ok=True, queue_depth=counts.get("queued",0), sending=counts.get("sending",0),
-                   failed=counts.get("failed",0), uncertain=counts.get("uncertain",0)), 200
+    with _queue_lock:
+        _prune_sent(time.monotonic())
+        counts = Counter(row["status"] for row in _events.values())
+        blocked = sum(1 for q in _pending_by_symbol.values()
+                      if q and _events[q[0]]["status"] in ("failed", "uncertain"))
+    return jsonify(ok=True, queue_depth=counts["queued"], sending=counts["sending"],
+                   failed=counts["failed"], uncertain=counts["uncertain"],
+                   blocked_pairs=blocked), 200
+
+def _log_rejection(data, reason):
+    # Identify rejected alerts without logging user-controlled free-form text.
+    ticker = data.get("ticker") if isinstance(data, dict) else None
+    msg = data.get("message") if isinstance(data, dict) else None
+    kind = msg.split("|", 1)[0] if isinstance(msg, str) else None
+    if kind not in ("WCC_LONG", "WCC_SHORT", "WCC_CLOSE_LONG", "WCC_CLOSE_SHORT"):
+        kind = "unknown"
+    if not isinstance(ticker, str) or not TICKER_RE.fullmatch(ticker):
+        ticker = "unknown"
+    logger.warning("Webhook rejected ticker=%s kind=%s reason=%s", ticker, kind, reason)
 
 @app.post("/webhook")
 def webhook():
+    data = None
     try:
         data = json.loads(request.get_data(), parse_float=Decimal)
         if not isinstance(data,dict):
             raise ValueError("invalid payload")
         key, inserted = enqueue(data)
     except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation):
+        _log_rejection(data, "invalid payload")
         return jsonify(error="invalid payload"),400
-    except sqlite3.Error:
-        logger.error("Webhook queue unavailable")
-        return jsonify(error="queue unavailable"),503
-    logger.info("webhook event=%s ticker=%s duplicate=%s",key[:16],data["ticker"],not inserted)
+    except QueueCapacityError:
+        _log_rejection(data, "queue capacity reached")
+        return jsonify(error="queue capacity reached"),503
+    logger.info("webhook event=%s ticker=%s kind=%s duplicate=%s",key[:16],data["ticker"],
+                data["message"].split("|", 1)[0],not inserted)
     return (jsonify(ok=True,queued=True),202) if inserted else (jsonify(ok=True,duplicate=True),200)
 
 if os.getenv("WCC_DISABLE_WORKERS") != "1":
-    logger.info("WCC V2 using ephemeral SQLite; redeploys may clear queued alerts and duplicate history")
-    init_db()
+    logger.info("WCC V2.1 using in-memory queue; restart clears queued alerts and duplicate history")
     for n in range(WORKERS):
         threading.Thread(target=worker,name=f"wcc-worker-{n}",daemon=True).start()

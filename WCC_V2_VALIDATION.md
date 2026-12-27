@@ -1,22 +1,17 @@
-# WCC Config C V2 — candidate (not production-approved)
+# WCC Config C V2.1 — no-disk relay
 
-Existing Pine, alert envelope, TP/SL price-move semantics, 1–20x leverage, margin mode, ticker-specific close, and endpoint retained. No webhook authentication added at user's request. This leaves the endpoint exposed and is a material risk.
+Replaces the temporary SQLite database after production webhook 503 errors. Existing Pine, alert JSON, precise Decimal/tick-size price processing, TP/SL price-move semantics, 1–20x leverage, margin mode, symbol-specific close, and webhook URL retained. No webhook authentication added at user's request; this is a material security risk.
 
-## Deployment prerequisites
-- User explicitly requested no persistent disk. SQLite is located at /tmp/wcc-config-c-v2.sqlite3. Queue and duplicate history are not durable across Render instance replacement or deployment. One Gunicorn process, one Render instance; avoid PR previews sharing live Telegram credentials.
-- Run the GitHub Actions offline unit/HTTP suite with real Flask and requests installed.
-- Test with a dedicated non-trading Telegram chat and Cornix demo account; do not send sample entry/exit commands to a live channel.
-- Verify current positions and drain the existing in-memory queue before cutover.
-- Confirm Cornix reversal behavior. Relay cannot verify Binance/Cornix position or close execution from Telegram message acceptance. Explicit reversal metadata is logged; no inferred close is sent automatically. Existing behavior is retained, not claimed fixed.
-- External 30% SL at 10x is not liquidation protection. Existing values are retained.
+## Deployment
+One Gunicorn process, one Render instance. No persistent disk, database or SQLite file. Do not enable multiple processes or replicas sharing production Telegram credentials. Verify active positions and reconcile previously failed or pending signals before cutover; never automatically replay old close alerts.
 
-## Queue semantics
-SQLite WAL stores accepted payload and event keys before HTTP 202. A worker pool processes distinct symbols concurrently; earlier queued, sending, failed or uncertain events block later events for the same symbol. Known Telegram 429 responses retry up to 3 attempts. Ambiguous transport failures or 5xx responses are NOT automatically replayed, to avoid sending duplicate real signals. A response with Telegram message ID is logged and stored in the temporary database. A successful Telegram send is not a Cornix or Binance fill confirmation.
-Queued events recover only if the same SQLite file remains available; interrupted sending events become uncertain. Render redeploys or instance replacement can erase queued alerts and deduplication history. Operator must reconcile actual Telegram and Cornix records before editing failed/uncertain rows. Do not automatically replay stale entries. The database is not purged automatically. Monitor disk usage and `/status` failed/uncertain counts.
-Never run two processes on the same database. Cross-symbol ordering is not guaranteed; per-symbol ordering is by ingress order, not reordered by TradingView timestamps.
+## Queue
+Thread-safe condition-variable queue, three workers, FIFO per symbol, parallel across distinct symbols. Ingress validates and accepts into memory before responding 202; delivery happens asynchronously. Duplicate event keys remain for 24 hours after successful delivery; unresolved events are not evicted. Restart, redeploy, crash, or rollback loses queued signals and all duplicate history. No durable delivery or exactly-once guarantee.
 
-## Render readiness update
-`GET /health`, `GET /`, and their HEAD equivalents return 200 after successful database initialization, without querying SQLite on each probe. Queue counters and database availability are exposed separately at `GET /status`; this endpoint returns 503 if the database is unavailable. Workers poll at 250 ms when idle, rather than 100 ms. Do not use the lightweight health check as proof of delivery to Telegram or Cornix.
+Queue limit: 4096 unresolved events, 20000 total retained keys, 16 KiB HTTP body. Capacity returns 503 with a ticker/signal-type reason; duplicate requests are still acknowledged. Known Telegram 429 responses retry; ambiguous transport failures or 5xx are not automatically retried. Failed or uncertain events block later same-symbol alerts to avoid unsafe reordering; reconcile actual positions immediately if observed. Other symbols proceed independently.
+
+## Monitoring
+GET /health and GET / (including HEAD) return lightweight readiness. GET /status returns counts, including blocked_pairs, failed and uncertain. Telegram acknowledgement message_id is logged, not proof of exchange execution. Logs identify accepted, rejected, duplicate and delivered alert types, without logging credentials or raw payloads.
 
 ## Validation
-Run the core and Flask HTTP regression suite on Python 3.12 and 3.14 in GitHub Actions. The tests mock exchange and Telegram calls and must never send live alerts. Production delivery remains unverified until observed safely.
+GitHub Actions on Python 3.12 and 3.14; offline tests include concurrent ingress, duplicate detection, the reported ICNT close payload, per-pair ordering, failure isolation, queue limits and HTTP readiness. Mock Telegram and Binance only; never send test alerts to a live channel. Live trade delivery remains unverified until observed safely.
