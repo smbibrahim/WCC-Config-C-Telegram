@@ -319,7 +319,7 @@ def start_delivery_workers():
         return False
     # Unit tests explicitly opt out of delivery; no production env flag can
     # make a workerless process report healthy.
-    if app.testing:
+    if app.config.get("TESTING", False):
         return True
     pid = os.getpid()
     with _worker_start_lock:

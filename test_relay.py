@@ -24,7 +24,7 @@ try:
 except ImportError:
     sys.modules["requests"]=types.SimpleNamespace(RequestException=Exception)
 import app
-app.app.testing=True
+app.app.config["TESTING"]=True
 
 TEMPLATE="#{{SYMBOL}}~Exchanges: Binance Futures~Signal Type: Regular (Long)~Leverage: {margin} {leverage}x~~Entry: {entry}~~Take-Profit Targets:~1) {tp}~~Stop Targets:~1) {sl}"
 def event(ticker="SOLUSDT.P",kind="WCC_LONG",stamp="1",price="100",lev=10,margin="Isolated",mult="1.0000"):
@@ -163,7 +163,7 @@ class RelayTests(unittest.TestCase):
         from unittest.mock import Mock
         dead=Mock()
         dead.is_alive.return_value=False
-        with patch.object(app.app,"testing",False), patch.object(app,"_worker_pid",os.getpid()), \
+        with patch.dict(app.app.config,{"TESTING":False}), patch.object(app,"_worker_pid",os.getpid()), \
              patch.object(app,"_delivery_threads",[dead]*app.WORKERS), patch.object(app,"jsonify",side_effect=lambda **k:k):
             _,status=app.health()
             self.assertEqual(status,503)
@@ -171,7 +171,7 @@ class RelayTests(unittest.TestCase):
         from unittest.mock import Mock
         alive=Mock()
         alive.is_alive.return_value=True
-        with patch.object(app.app,"testing",False), patch.object(app,"_worker_pid",os.getpid()+1), \
+        with patch.dict(app.app.config,{"TESTING":False}), patch.object(app,"_worker_pid",os.getpid()+1), \
              patch.object(app,"_delivery_threads",[alive]*app.WORKERS), patch.object(app,"jsonify",side_effect=lambda **k:k):
             _,status=app.health()
             self.assertEqual(status,503)
