@@ -50,7 +50,18 @@ For entry messages (`WCC_LONG` / `WCC_SHORT`), the relay fills `{entry}`, `{tp}`
 
 ## Alert delivery and verification
 
-- Entry and symbol-scoped close alerts are validated, then placed on one FIFO in-memory queue. The webhook responds with HTTP 202 immediately; Telegram delivery runs asynchronously, with up to three attempts for transient failures.
+- Entry and symbol-scoped close alerts are validated, then placed on per-symbol FIFO in-memory queues. The webhook responds with HTTP 202 once accepted; Telegram delivery runs asynchronously, preserving per-symbol order.
 - The relay converts the Pine template's `~` separators into actual line breaks. Entry, TP and SL values are rounded to the Binance symbol's tick size and formatted to that precision.
 - The queue and duplicate-suppression state are in memory. A service restart can discard events that were accepted but not yet delivered, and the deduplication window resets after a restart. Check Render application logs for delivery failures.
 - Before live trading, run a controlled demo entry and matching close for each pair. Confirm the Telegram text, Cornix order creation, pair-only close behaviour, and the actual Cornix fill versus the TradingView reference price.
+
+
+## V2.5 reliability and monitoring
+
+- Keep one Gunicorn worker and four threads on the existing Render service. Four background delivery workers (one close-only) preserve ordering by symbol.
+- Binance HTTP 418/429 triggers a shared cooldown honoring Retry-After; other metadata failures back off up to five minutes. Verified exchange rules are cached for one hour and may be reused for at most 24 hours during an outage. No guessed tick sizes are used. A cold cache waits at most five seconds per entry; an active rate-limit cooldown fails cold entries promptly so an eligible close can proceed.
+- A pre-send entry failure or explicit Telegram rejection releases the pair queue, retaining the event's dedup record. A failed close or ambiguous network outcome blocks that pair and requires manual reconciliation. Do not replay historical signals blindly.
+- Telegram HTTP 429 retries only for explicitly rejected sends with a retry delay of ten seconds or less; longer cooldowns fail visibly without sending early. Unknown delivery outcomes are never automatically retried.
+- /status reports version, metadata readiness, metadata cooldown, released failures, oldest pending age, blocked pairs and latency. Successful Telegram sends are logged with Telegram message IDs; this is not confirmation of Cornix execution.
+- Delivery failures emit ERROR logs. Optional TELEGRAM_ALERT_CHAT_ID enables separate non-trading admin notifications (must differ from the trading chat); no change to existing credentials is required. The admin notice queue is bounded and best effort.
+- The service intentionally uses no persistent disk. A restart or deployment can lose unsent alerts and duplicate history. Check queue_depth, sending and blocked_pairs before deploying. No historical alerts are automatically replayed.

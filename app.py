@@ -4,6 +4,8 @@ import json
 from collections import Counter, deque
 import os
 import re
+import queue
+from email.utils import parsedate_to_datetime
 import threading
 import time
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
@@ -37,11 +39,16 @@ class QueueCapacityError(Exception):
 
 TICKER_RE = re.compile(r"^[A-Z0-9]{2,30}(?:[.][A-Z0-9]{1,5})?$")
 EXCHANGE_INFO_TTL_SECONDS = 3600
+MAX_METADATA_AGE_SECONDS = 86400
+METADATA_COLD_WAIT_SECONDS = 5
+RELAY_VERSION = "2.5"
 _exchange_info_lock = threading.Lock()
 _exchange_info_cache = {"expires_at": 0.0, "symbols": {}}
 _metadata_thread = None
 _metadata_ready = threading.Event()
 _metadata_wake = threading.Event()
+_failure_notices = queue.Queue(maxsize=256)
+_notice_thread = None
 _http_local = threading.local()
 _latency_lock = threading.Lock()
 _latency = {name: deque(maxlen=2048) for name in ("ingress", "entry_total", "close_total", "queue", "decode", "telegram")}
@@ -84,11 +91,45 @@ class MetadataUnavailable(ValueError):
     pass
 
 
+def _retry_after_seconds(response, default):
+    """Honor both seconds and HTTP-date Retry-After without retrying early."""
+    try:
+        raw = response.headers.get("Retry-After")
+        if raw is None:
+            return default
+        try:
+            seconds = float(raw)
+        except (ValueError, TypeError):
+            seconds = parsedate_to_datetime(raw).timestamp() - time.time()
+        if not (0 <= seconds < float("inf")):
+            return default
+        return max(1, seconds)
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return default
+
+
+def _usable_cache(cache=None):
+    cache = _exchange_info_cache if cache is None else cache
+    verified = cache.get("verified_at")
+    return verified is not None and time.monotonic() - verified <= MAX_METADATA_AGE_SECONDS
+
+
+def _cached_rules(ticker, cache):
+    if not _usable_cache(cache):
+        raise MetadataUnavailable("Binance metadata unavailable: no recent verified snapshot")
+    rules = cache["symbols"].get(normalize_symbol(ticker))
+    if rules is None:
+        raise ValueError("ticker is not a listed Binance USD-M futures symbol")
+    if rules["status"] != "TRADING":
+        raise ValueError("Binance futures symbol is not currently trading")
+    return rules
+
+
 def _refresh_symbol_rules(ticker):
-    symbol = normalize_symbol(ticker)
-    now = time.monotonic()
     with _exchange_info_lock:
-        if now >= _exchange_info_cache["expires_at"]:
+        now = time.monotonic()
+        cache = _exchange_info_cache
+        if now >= cache["expires_at"] and now >= cache.get("retry_at", 0):
             failure = "unknown"
             for attempt in range(3):
                 try:
@@ -109,29 +150,36 @@ def _refresh_symbol_rules(ticker):
                                 symbols[item["symbol"]] = {"tick_size": tick, "status": item.get("status")}
                     if not symbols:
                         raise ValueError("empty exchange information")
-                    _exchange_info_cache.update(symbols=symbols,
-                        expires_at=time.monotonic() + EXCHANGE_INFO_TTL_SECONDS,
-                        verified_at=time.monotonic())
+                    fetched = time.monotonic()
+                    cache.update(symbols=symbols, expires_at=fetched + EXCHANGE_INFO_TTL_SECONDS,
+                                 verified_at=fetched, retry_at=0.0, last_error=None, failures=0)
                     _metadata_ready.set()
+                    logger.info("Binance metadata ready symbols=%d", len(symbols))
                     break
                 except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError, InvalidOperation) as exc:
-                    status = getattr(getattr(exc, "response", None), "status_code", None)
+                    error_response = getattr(exc, "response", None)
+                    status = getattr(error_response, "status_code", None)
                     failure = type(exc).__name__ + (f" HTTP {status}" if status is not None else "")
                     logger.warning("Binance metadata refresh attempt=%s reason=%s", attempt+1, failure)
+                    if status in (418, 429):
+                        # Do not hammer an IP ban or rate limit. The old verified
+                        # snapshot remains available during the cooldown.
+                        delay = _retry_after_seconds(error_response, 120 if status == 418 else 30)
+                        cache.update(retry_at=time.monotonic()+delay, last_error=failure,
+                                     failures=cache.get("failures",0)+1)
+                        logger.warning("Binance metadata cooldown seconds=%.0f", delay)
+                        break
                     if attempt < 2:
                         time.sleep(0.25 * (attempt+1))
             else:
-                verified = _exchange_info_cache.get("verified_at")
-                if verified is None or time.monotonic() - verified > 86400 or symbol not in _exchange_info_cache["symbols"]:
-                    raise MetadataUnavailable("Binance metadata unavailable: " + failure)
-                logger.warning("Using last verified Binance metadata symbol=%s age_seconds=%.0f",
-                               symbol, time.monotonic()-verified)
-        rules = _exchange_info_cache["symbols"].get(symbol)
-        if rules is None:
-            raise ValueError("ticker is not a listed Binance USD-M futures symbol")
-        if rules["status"] != "TRADING":
-            raise ValueError("Binance futures symbol is not currently trading")
-        return rules
+                failures = cache.get("failures",0)+1
+                cache.update(retry_at=time.monotonic()+min(300, 10*2**min(failures-1,5)),
+                             last_error=failure, failures=failures)
+        if not _usable_cache(cache):
+            _metadata_ready.clear()
+            raise MetadataUnavailable("Binance metadata unavailable: " + (cache.get("last_error") or "no recent verified snapshot"))
+        return _cached_rules(ticker, cache)
+
 
 def metadata_worker():
     while True:
@@ -139,31 +187,25 @@ def metadata_worker():
             _refresh_symbol_rules("BTCUSDT")
         except Exception as exc:
             logger.warning("Background Binance refresh unavailable reason=%s", type(exc).__name__)
-        # Retry a cold or expired cache every 10 seconds; otherwise refresh at TTL.
-        delay = max(10, _exchange_info_cache["expires_at"] - time.monotonic())
+        cache = _exchange_info_cache.copy()
+        delay = max(1, max(cache["expires_at"], cache.get("retry_at",0)) - time.monotonic())
         _metadata_wake.wait(delay)
         _metadata_wake.clear()
 
 
 def get_binance_symbol_rules(ticker):
-    # Offline callers retain the synchronous refresh path. In the serving worker
-    # network I/O is confined to the dedicated metadata thread.
     if _metadata_thread is None:
         return _refresh_symbol_rules(ticker)
-    if not _metadata_ready.is_set():
-        _metadata_wake.set()
-        # Cold start only: bounded wait, without holding the queue lock.
-        _metadata_ready.wait(17)
     cache = _exchange_info_cache.copy()
-    verified = cache.get("verified_at")
-    if verified is None or time.monotonic() - verified > 86400:
-        raise MetadataUnavailable("Binance metadata unavailable: no recent verified snapshot")
-    rules = cache["symbols"].get(normalize_symbol(ticker))
-    if rules is None:
-        raise ValueError("ticker is not a listed Binance USD-M futures symbol")
-    if rules["status"] != "TRADING":
-        raise ValueError("Binance futures symbol is not currently trading")
-    return rules
+    if not _usable_cache(cache):
+        # Never keep a same-symbol exit behind a long Binance ban.
+        if cache.get("retry_at",0) > time.monotonic():
+            raise MetadataUnavailable("Binance metadata unavailable: " + (cache.get("last_error") or "refresh cooldown"))
+        _metadata_wake.set()
+        # A cold start gets a short chance to hydrate; closes need no metadata.
+        _metadata_ready.wait(METADATA_COLD_WAIT_SECONDS)
+        cache = _exchange_info_cache.copy()
+    return _cached_rules(ticker, cache)
 
 def price_to_tick(value, tick_size, rounding=ROUND_HALF_UP):
     value = Decimal(str(value))
@@ -312,7 +354,7 @@ def finish(row, status, detail=None, message_id=None, release=False):
         current = _events[row["event_id"]]
         if current["status"] != "sending":
             return
-        current.update(status=status, detail=detail, telegram_id=message_id)
+        current.update(status=status, detail=detail, telegram_id=message_id, released=(status == "sent" or release))
         current.pop("payload", None)
         if status == "sent" or release:
             q = _pending_by_symbol[current["symbol"]]
@@ -320,14 +362,28 @@ def finish(row, status, detail=None, message_id=None, release=False):
             if not q:
                 del _pending_by_symbol[current["symbol"]]
             _sent_history.append((time.monotonic(), row["event_id"]))
-        # Failed or ambiguous events block later same-symbol alerts. Operator
-        # must reconcile actual positions; never silently reorder or replay.
+        # Failed closes and ambiguous deliveries stay blocked. Definitively
+        # unsent entries release the next signal, while retaining dedup history.
         _queue_lock.notify_all()
     if status == "sent":
         record_latency("close_total" if row["kind"].startswith("WCC_CLOSE") else "entry_total", (time.monotonic()-row["received"])*1000)
-    logger.info("event=%s symbol=%s kind=%s status=%s message_id=%s latency_ms=%.1f reason=%s",
+    log = logger.info if status == "sent" else logger.error
+    log("event=%s symbol=%s kind=%s status=%s message_id=%s latency_ms=%.1f reason=%s",
                 row["event_id"][:16], row["symbol"], row["kind"], status, message_id,
                 (time.monotonic()-row["received"])*1000, detail or "-")
+    if status != "sent":
+        logger.error("delivery_action_required event=%s released=%s; verify actual position; do not replay blindly",
+                     row["event_id"][:16], release)
+        if _notice_thread is not None:
+            try:
+                _failure_notices.put_nowait((row["event_id"][:16], status, release))
+            except queue.Full:
+                logger.error("Admin notification queue full; see delivery logs")
+
+
+class DeliveryRejected(ValueError):
+    """Telegram explicitly confirmed that this request was not accepted."""
+
 
 class DeliveryUncertain(Exception):
     pass
@@ -347,18 +403,32 @@ def telegram_send(text):
             # Do not retry a possibly accepted send.
             raise DeliveryUncertain("Telegram transport outcome unknown") from None
         if response.status_code == 429:
+            try:
+                body = response.json()
+            except (ValueError, TypeError):
+                raise DeliveryUncertain("Telegram rate-limit acknowledgement invalid") from None
+            if not isinstance(body, dict) or body.get("ok") is not False:
+                raise DeliveryUncertain("Telegram rate-limit outcome unknown")
             if attempt < 2:
                 try:
-                    delay = int(response.json().get("parameters",{}).get("retry_after",1))
-                except (ValueError, TypeError):
+                    delay = int(body.get("parameters",{}).get("retry_after",1))
+                except (ValueError, TypeError, AttributeError):
                     delay = 1
-                time.sleep(min(max(delay,1),60))
+                if delay > 10:
+                    raise DeliveryRejected("Telegram rate limit exceeds delivery window")
+                time.sleep(max(delay,1))
                 continue
-            raise ValueError("Telegram rate limit exhausted")
+            raise DeliveryRejected("Telegram rate limit exhausted")
         if response.status_code >= 500:
             raise DeliveryUncertain("Telegram server outcome unknown")
         if response.status_code != 200:
-            raise ValueError("Telegram rejected request")
+            try:
+                body = response.json()
+            except (ValueError, TypeError):
+                raise DeliveryUncertain("Telegram rejection acknowledgement invalid") from None
+            if 400 <= response.status_code < 500 and isinstance(body, dict) and body.get("ok") is False:
+                raise DeliveryRejected(f"Telegram rejected request HTTP {response.status_code}")
+            raise DeliveryUncertain("Telegram response outcome unknown")
         try:
             body = response.json()
             if body.get("ok") is not True:
@@ -395,8 +465,10 @@ def process(row):
         finish(row,"sent",message_id=message_id)
     except DeliveryUncertain:
         finish(row,"uncertain","Telegram outcome unknown; manual reconciliation required")
+    except DeliveryRejected as exc:
+        finish(row, "failed", str(exc), release=row["kind"] in ("WCC_LONG","WCC_SHORT"))
     except Exception:
-        finish(row,"failed","Telegram delivery rejected or unavailable")
+        finish(row,"uncertain","Telegram delivery outcome unknown; manual reconciliation required")
 
 def worker(close_only=False):
     while True:
@@ -409,9 +481,26 @@ def worker(close_only=False):
                          row["event_id"][:16], row["symbol"], row["kind"])
             finish(row, "uncertain", "Unexpected worker exception; reconcile before replay")
 
+def notice_worker(chat_id):
+    while True:
+        event_id, status, released = _failure_notices.get()
+        try:
+            url = "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/sendMessage"
+            response = telegram_session().post(url, json={
+                "chat_id": chat_id,
+                "text": f"WCC relay delivery incident {event_id}: {status}. Queue released: {released}. Review Render logs and reconcile actual positions."
+            }, timeout=5)
+            if response.status_code != 200 or response.json().get("ok") is not True:
+                logger.error("Admin notification not acknowledged event=%s", event_id)
+        except Exception:
+            logger.error("Admin notification unavailable event=%s", event_id)
+        finally:
+            _failure_notices.task_done()
+
+
 def start_delivery_workers():
     """Start only in the serving process, never while importing the module."""
-    global _worker_pid, _metadata_thread
+    global _worker_pid, _metadata_thread, _notice_thread
     if not _queue_ready:
         return False
     # Unit tests explicitly opt out of delivery; no production env flag can
@@ -428,7 +517,11 @@ def start_delivery_workers():
                 thread = threading.Thread(target=worker, args=(n == WORKERS-1,), name=f"wcc-worker-{n}", daemon=True)
                 _delivery_threads.append(thread)
                 thread.start()
-            logger.info("WCC V2.4 delivery workers started pid=%d count=%d; restart clears queue and dedup history",
+            admin_chat = os.getenv("TELEGRAM_ALERT_CHAT_ID")
+            if admin_chat and admin_chat != os.getenv("TELEGRAM_CHAT_ID"):
+                _notice_thread = threading.Thread(target=notice_worker, args=(admin_chat,), name="wcc-admin-notices", daemon=True)
+                _notice_thread.start()
+            logger.info("WCC V2.5 delivery workers started pid=%d count=%d; restart clears queue and dedup history",
                         pid, len(_delivery_threads))
         # A pre-fork thread copied into a child is not an active worker.
         # Refuse readiness instead of accepting alerts into a dead queue.
@@ -452,14 +545,20 @@ def queue_status():
         counts = Counter(row["status"] for row in _events.values())
         blocked = sum(1 for q in _pending_by_symbol.values()
                       if q and _events[q[0]]["status"] in ("failed", "uncertain"))
-    return jsonify(ok=True, queue_depth=counts["queued"], sending=counts["sending"],
+        released_failed = sum(1 for r in _events.values() if r["status"] == "failed" and r.get("released"))
+        pending_age = max((time.monotonic()-r["received"] for r in _events.values()
+                           if r["status"] in ("queued","sending")), default=0)
+    cache = _exchange_info_cache.copy()
+    return jsonify(ok=True, version=RELAY_VERSION, queue_depth=counts["queued"], sending=counts["sending"],
                    failed=counts["failed"], uncertain=counts["uncertain"],
-                   sent=counts["sent"], blocked_pairs=blocked,
+                   sent=counts["sent"], blocked_pairs=blocked, released_failed=released_failed,
+                   oldest_pending_seconds=round(pending_age,1), admin_notices_enabled=_notice_thread is not None,
                    delivery_workers=sum(t.is_alive() for t in _delivery_threads),
                    process_id=os.getpid(), latency_ms=latency_snapshot(),
-                   metadata_symbols=len(_exchange_info_cache["symbols"]),
-                   metadata_age_seconds=round(time.monotonic()-_exchange_info_cache["verified_at"], 1) if "verified_at" in _exchange_info_cache else None,
-                   metadata_ready=_metadata_ready.is_set()), 200
+                   metadata_symbols=len(cache["symbols"]),
+                   metadata_age_seconds=round(time.monotonic()-cache["verified_at"], 1) if "verified_at" in cache else None,
+                   metadata_retry_seconds=round(max(0,cache.get("retry_at",0)-time.monotonic()),1),
+                   metadata_last_error=cache.get("last_error"), metadata_ready=_usable_cache(cache)), 200
 
 def _log_rejection(data, reason):
     # Identify rejected alerts without logging user-controlled free-form text.
@@ -497,3 +596,4 @@ def webhook():
 
 # Worker initialization is handled by gunicorn.conf.py after fork, or by the first
 # health/status/webhook request if a WSGI server does not load that configuration.
+
