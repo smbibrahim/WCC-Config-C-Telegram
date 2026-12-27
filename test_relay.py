@@ -9,14 +9,13 @@ from unittest.mock import patch
 
 # Core tests run entirely offline, even without web dependencies installed.
 # Actual Flask HTTP integration is additionally tested when Flask is available.
-os.environ["WCC_DISABLE_WORKERS"]="1"
 try:
     import flask
     HAVE_FLASK=True
 except ImportError:
     HAVE_FLASK=False
     class Flask:
-        def __init__(self,*args): self.config={}
+        def __init__(self,*args): self.config={}; self.testing=False
         def get(self,*args): return lambda f:f
         def post(self,*args): return lambda f:f
     sys.modules["flask"]=types.SimpleNamespace(Flask=Flask,jsonify=lambda **k:k,request=None)
@@ -25,6 +24,7 @@ try:
 except ImportError:
     sys.modules["requests"]=types.SimpleNamespace(RequestException=Exception)
 import app
+app.app.testing=True
 
 TEMPLATE="#{{SYMBOL}}~Exchanges: Binance Futures~Signal Type: Regular (Long)~Leverage: {margin} {leverage}x~~Entry: {entry}~~Take-Profit Targets:~1) {tp}~~Stop Targets:~1) {sl}"
 def event(ticker="SOLUSDT.P",kind="WCC_LONG",stamp="1",price="100",lev=10,margin="Isolated",mult="1.0000"):
@@ -159,6 +159,22 @@ class RelayTests(unittest.TestCase):
         with patch.object(app,"jsonify",side_effect=lambda **k:k):
             data,status=app.queue_status()
             self.assertEqual((status,data["blocked_pairs"],data["queue_depth"]),(200,1,1))
+    def test_dead_workers_not_ready(self):
+        from unittest.mock import Mock
+        dead=Mock()
+        dead.is_alive.return_value=False
+        with patch.object(app.app,"testing",False), patch.object(app,"_worker_pid",os.getpid()), \
+             patch.object(app,"_delivery_threads",[dead]*app.WORKERS), patch.object(app,"jsonify",side_effect=lambda **k:k):
+            _,status=app.health()
+            self.assertEqual(status,503)
+    def test_wrong_process_not_ready(self):
+        from unittest.mock import Mock
+        alive=Mock()
+        alive.is_alive.return_value=True
+        with patch.object(app.app,"testing",False), patch.object(app,"_worker_pid",os.getpid()+1), \
+             patch.object(app,"_delivery_threads",[alive]*app.WORKERS), patch.object(app,"jsonify",side_effect=lambda **k:k):
+            _,status=app.health()
+            self.assertEqual(status,503)
     def test_health_http_routes(self):
         if not HAVE_FLASK:self.skipTest("Flask unavailable")
         with app.app.test_client() as client:

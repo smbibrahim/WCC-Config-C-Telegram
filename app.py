@@ -28,6 +28,9 @@ _pending_by_symbol = {}
 _sent_history = deque()
 _next_seq = 0
 _queue_ready = True
+_worker_start_lock = threading.Lock()
+_worker_pid = None
+_delivery_threads = []
 
 class QueueCapacityError(Exception):
     pass
@@ -309,17 +312,41 @@ def worker():
                          row["event_id"][:16], row["symbol"], row["kind"])
             finish(row, "uncertain", "Unexpected worker exception; reconcile before replay")
 
+def start_delivery_workers():
+    """Start only in the serving process, never while importing the module."""
+    global _worker_pid
+    if not _queue_ready:
+        return False
+    # Unit tests explicitly opt out of delivery; no production env flag can
+    # make a workerless process report healthy.
+    if app.testing:
+        return True
+    pid = os.getpid()
+    with _worker_start_lock:
+        if _worker_pid is None:
+            _worker_pid = pid
+            for n in range(WORKERS):
+                thread = threading.Thread(target=worker, name=f"wcc-worker-{n}", daemon=True)
+                _delivery_threads.append(thread)
+                thread.start()
+            logger.info("WCC V2.2 delivery workers started pid=%d count=%d; restart clears queue and dedup history",
+                        pid, len(_delivery_threads))
+        # A pre-fork thread copied into a child is not an active worker.
+        # Refuse readiness instead of accepting alerts into a dead queue.
+        return (_worker_pid == pid and len(_delivery_threads) == WORKERS
+                and all(t.is_alive() for t in _delivery_threads))
+
 @app.get("/")
 @app.get("/health")
 def health():
-    if not _queue_ready:
-        return jsonify(ok=False), 503
+    if not start_delivery_workers():
+        return jsonify(ok=False, error="delivery workers unavailable"), 503
     return jsonify(ok=True), 200
 
 @app.get("/status")
 def queue_status():
-    if not _queue_ready:
-        return jsonify(ok=False, error="queue not initialized"), 503
+    if not start_delivery_workers():
+        return jsonify(ok=False, error="delivery workers unavailable"), 503
     with _queue_lock:
         _prune_sent(time.monotonic())
         counts = Counter(row["status"] for row in _events.values())
@@ -327,7 +354,9 @@ def queue_status():
                       if q and _events[q[0]]["status"] in ("failed", "uncertain"))
     return jsonify(ok=True, queue_depth=counts["queued"], sending=counts["sending"],
                    failed=counts["failed"], uncertain=counts["uncertain"],
-                   blocked_pairs=blocked), 200
+                   sent=counts["sent"], blocked_pairs=blocked,
+                   delivery_workers=sum(t.is_alive() for t in _delivery_threads),
+                   process_id=os.getpid()), 200
 
 def _log_rejection(data, reason):
     # Identify rejected alerts without logging user-controlled free-form text.
@@ -347,6 +376,9 @@ def webhook():
         data = json.loads(request.get_data(), parse_float=Decimal)
         if not isinstance(data,dict):
             raise ValueError("invalid payload")
+        if not start_delivery_workers():
+            _log_rejection(data, "delivery workers unavailable")
+            return jsonify(error="delivery workers unavailable"),503
         key, inserted = enqueue(data)
     except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation):
         _log_rejection(data, "invalid payload")
@@ -358,7 +390,5 @@ def webhook():
                 data["message"].split("|", 1)[0],not inserted)
     return (jsonify(ok=True,queued=True),202) if inserted else (jsonify(ok=True,duplicate=True),200)
 
-if os.getenv("WCC_DISABLE_WORKERS") != "1":
-    logger.info("WCC V2.1 using in-memory queue; restart clears queued alerts and duplicate history")
-    for n in range(WORKERS):
-        threading.Thread(target=worker,name=f"wcc-worker-{n}",daemon=True).start()
+# Worker initialization is handled by gunicorn.conf.py after fork, or by the first
+# health/status/webhook request if a WSGI server does not load that configuration.
