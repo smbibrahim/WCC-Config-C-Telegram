@@ -1,11 +1,13 @@
 import logging
-import math
+import hashlib
+import json
+import sqlite3
 import os
 import re
 import threading
 import time
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
-from queue import Queue
+from contextlib import closing
 
 import requests
 from flask import Flask, jsonify, request
@@ -16,10 +18,8 @@ logger = logging.getLogger("wcc-relay")
 
 # TradingView webhook acceptance is kept separate from Telegram delivery.
 # A single FIFO worker preserves entry -> close -> reverse-entry ordering.
-delivery_queue = Queue()
-state_lock = threading.Lock()
-seen = {}
-pending = set()
+DB_PATH = os.getenv("WCC_DB_PATH", "/var/data/wcc.sqlite3" if os.path.ismount("/var/data") else "/tmp/wcc.sqlite3")
+WORKERS = 3
 
 TICKER_RE = re.compile(r"^[A-Z0-9]{2,30}(?:[.][A-Z0-9]{1,5})?$")
 EXCHANGE_INFO_TTL_SECONDS = 3600
@@ -80,9 +80,11 @@ def price_to_tick(value, tick_size, rounding=ROUND_HALF_UP):
         raise ValueError("invalid price or tick size")
     ticks = (value / tick_size).to_integral_value(rounding=rounding)
     rounded_value = (ticks * tick_size).quantize(tick_size)
+    if rounded_value <= 0:
+        raise ValueError("price rounds to zero")
     return format(rounded_value, "f")
 
-def decode(data):
+def decode(data, validate_only=False):
     ticker = data.get("ticker")
     if not isinstance(ticker, str) or not TICKER_RE.fullmatch(ticker):
         raise ValueError("invalid ticker")
@@ -114,22 +116,24 @@ def decode(data):
 
     try:
         _, take_profit_pct, stop_loss_pct, leverage, margin_mode, price_multiplier, template = message.split("|", 6)
-        price = float(data["price"]) * float(price_multiplier)
-        take_profit_pct = float(take_profit_pct)
-        stop_loss_pct = float(stop_loss_pct)
+        price = Decimal(str(data["price"])) * Decimal(price_multiplier)
+        take_profit_pct = Decimal(take_profit_pct)
+        stop_loss_pct = Decimal(stop_loss_pct)
         leverage_int = int(leverage)
-    except (ValueError, TypeError, KeyError) as exc:
+    except (ValueError, TypeError, KeyError, InvalidOperation) as exc:
         raise ValueError("invalid entry parameters") from exc
 
     if (
-        not math.isfinite(price) or price <= 0
-        or not 0 < take_profit_pct < 100
-        or not 0 < stop_loss_pct < 100
+        not price.is_finite() or price <= 0
+        or not take_profit_pct.is_finite() or not 0 < take_profit_pct < 100
+        or not stop_loss_pct.is_finite() or not 0 < stop_loss_pct < 100
         or not 1 <= leverage_int <= 20
         or margin_mode not in ("Isolated", "Cross")
     ):
         raise ValueError("invalid parameters")
 
+    if validate_only:
+        return {"kind": kind}
     direction = 1 if kind == "WCC_LONG" else -1
     rules = get_binance_symbol_rules(ticker)
     tick_size = rules["tick_size"]
@@ -146,107 +150,164 @@ def decode(data):
         "leverage": str(leverage_int),
         "margin": margin_mode,
     }
+    e,t,l = map(Decimal, (values["entry"], values["tp"], values["sl"]))
+    if not (l < e < t if direction == 1 else t < e < l):
+        raise ValueError("rounded targets do not bracket entry")
+    template = template.replace("{{SYMBOL}}", cornix_symbol_from_ticker(ticker))
     for key, value in values.items():
         template = template.replace("{" + key + "}", value)
     return {"kind": kind, "text": template.replace("~", "\n")}
 
-def telegram_send(text):
-    payload = {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text}
-    response = requests.post(
-        "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/sendMessage",
-        json=payload,
-        timeout=5,
-    )
-    response.raise_for_status()
-    body = response.json()
-    if not body.get("ok"):
-        raise RuntimeError("Telegram rejected sendMessage")
-    return body["result"]["message_id"]
+
+def connect():
+    db = sqlite3.connect(DB_PATH, timeout=1.0, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA busy_timeout=1000")
+    db.execute("PRAGMA synchronous=FULL")
+    return db
+
+def init_db():
+    with closing(connect()) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("""CREATE TABLE IF NOT EXISTS events (
+            seq INTEGER PRIMARY KEY, event_id TEXT UNIQUE NOT NULL,
+            symbol TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued', received REAL NOT NULL,
+            detail TEXT, telegram_id INTEGER)""")
+        db.execute("CREATE INDEX IF NOT EXISTS event_order ON events(symbol, seq, status)")
+        # A crash during an HTTP send cannot prove whether Telegram accepted it.
+        # Never automatically replay an ambiguous send, or later signals for that pair.
+        db.execute("UPDATE events SET status='uncertain', detail='Interrupted during processing; reconcile before replay' WHERE status='sending'")
 
 def event_key(data):
-    return (
-        data["ticker"], data["time"], data["order_id"],
-        data["message"], data["price"],
-    )
+    fields = [data[k] for k in ("ticker", "time", "order_id", "message", "price")]
+    if any(not isinstance(v, (str,int,Decimal)) for v in fields):
+        raise ValueError("invalid event fields")
+    # JSON numeric and string representations of the same fill must hash identically.
+    price = Decimal(str(fields[4]))
+    if not price.is_finite() or price <= 0:
+        raise ValueError("invalid fill price")
+    fields[4] = format(price.normalize(), "f")
+    return hashlib.sha256(json.dumps(fields, separators=(",",":"), default=str).encode()).hexdigest()
 
-def deliver_event(item):
-    key = item["key"]
-    symbol = normalize_symbol(item["data"]["ticker"])
-    kind = item["decoded"]["kind"]
-    try:
-        # Retry transient Telegram/network failures without making TradingView
-        # wait for Telegram's response.
-        if kind in ("WCC_LONG", "WCC_SHORT"):
-            for attempt in range(3):
-                try:
-                    telegram_send(item["decoded"]["text"])
-                    break
-                except (requests.RequestException, ValueError, KeyError, RuntimeError) as exc:
-                    if attempt == 2:
-                        raise
-                    logger.warning("Telegram entry delivery attempt %s failed: %s", attempt + 1, exc)
-                    time.sleep(0.5 * (2 ** attempt))
-            direction = "LONG" if kind == "WCC_LONG" else "SHORT"
-            logger.info("Entry delivered: %s %s", symbol, direction)
+def enqueue(data):
+    kind = decode(data, validate_only=True)["kind"]
+    key = event_key(data)
+    with closing(connect()) as db:
+        cur = db.execute("INSERT OR IGNORE INTO events(event_id,symbol,kind,payload,received) VALUES(?,?,?,?,?)",
+            (key, normalize_symbol(data["ticker"]), kind, json.dumps(data, default=str), time.time()))
+        return key, cur.rowcount == 1
 
-        else:
-            # Symbol-scoped Cornix close; other pairs are unaffected.
-            for attempt in range(3):
-                try:
-                    telegram_send(item["decoded"]["text"])
-                    break
-                except (requests.RequestException, ValueError, KeyError, RuntimeError) as exc:
-                    if attempt == 2:
-                        raise
-                    logger.warning("Telegram close delivery attempt %s failed: %s", attempt + 1, exc)
-                    time.sleep(0.5 * (2 ** attempt))
-            logger.info("Symbol-specific close delivered: %s command=%s", symbol, item["decoded"]["text"])
+def claim():
+    with closing(connect()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT * FROM events a WHERE status='queued' AND NOT EXISTS
+            (SELECT 1 FROM events b WHERE b.symbol=a.symbol AND b.seq<a.seq
+            AND b.status IN ('queued','sending','failed','uncertain')) ORDER BY seq LIMIT 1""").fetchone()
+        if row:
+            db.execute("UPDATE events SET status='sending' WHERE seq=?", (row["seq"],))
+        db.execute("COMMIT")
+        return row
 
-        with state_lock:
-            pending.discard(key)
-            seen[key] = time.monotonic()
+def finish(row, status, detail=None, message_id=None):
+    with closing(connect()) as db:
+        db.execute("UPDATE events SET status=?,detail=?,telegram_id=? WHERE seq=?",
+                   (status,detail,message_id,row["seq"]))
+    logger.info("event=%s symbol=%s kind=%s status=%s message_id=%s latency_ms=%.1f",
+                row["event_id"][:16],row["symbol"],row["kind"],status,message_id,
+                (time.time()-row["received"])*1000)
 
-    except Exception:
-        logger.exception("Webhook event delivery failed; event=%s kind=%s symbol=%s", key, kind, symbol)
-        with state_lock:
-            pending.discard(key)
-        # TradingView has already received an HTTP acknowledgement. Keep a
-        # failure log for operator action; do not silently broaden a close.
+class DeliveryUncertain(Exception):
+    pass
 
-def delivery_worker():
-    while True:
-        item = delivery_queue.get()
+def telegram_send(text):
+    payload = {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text}
+    url = "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/sendMessage"
+    for attempt in range(3):
         try:
-            deliver_event(item)
-        finally:
-            delivery_queue.task_done()
+            response = requests.post(url, json=payload, timeout=5)
+        except requests.RequestException:
+            # Do not retry a possibly accepted send.
+            raise DeliveryUncertain("Telegram transport outcome unknown") from None
+        if response.status_code == 429:
+            if attempt < 2:
+                try:
+                    delay = int(response.json().get("parameters",{}).get("retry_after",1))
+                except (ValueError, TypeError):
+                    delay = 1
+                time.sleep(min(max(delay,1),60))
+                continue
+            raise ValueError("Telegram rate limit exhausted")
+        if response.status_code >= 500:
+            raise DeliveryUncertain("Telegram server outcome unknown")
+        if response.status_code != 200:
+            raise ValueError("Telegram rejected request")
+        try:
+            body = response.json()
+            if body.get("ok") is not True:
+                raise ValueError("Telegram rejected send")
+            return int(body["result"]["message_id"])
+        except (ValueError, TypeError, KeyError):
+            raise DeliveryUncertain("Telegram acknowledgement invalid") from None
 
-_worker = threading.Thread(target=delivery_worker, name="telegram-delivery", daemon=True)
-_worker.start()
+def process(row):
+    try:
+        data = json.loads(row["payload"])
+        # Explicit reversal detection is informational only: no Cornix fill
+        # acknowledgement is available, so do not invent a close command.
+        prev = str(data.get("prev_market_position","")).lower()
+        if (prev,row["kind"]) in (("long","WCC_SHORT"),("short","WCC_LONG")):
+            logger.warning("explicit reversal event=%s; Cornix reversal must be configured and verified",row["event_id"][:16])
+        decoded = decode(data)
+    except Exception:
+        finish(row,"failed","Invalid payload or symbol metadata")
+        return
+    try:
+        message_id = telegram_send(decoded["text"])
+        finish(row,"sent",message_id=message_id)
+    except DeliveryUncertain:
+        finish(row,"uncertain","Telegram outcome unknown; manual reconciliation required")
+    except Exception:
+        finish(row,"failed","Telegram delivery rejected or unavailable")
+
+def worker():
+    while True:
+        try:
+            row = claim()
+            if row is None:
+                time.sleep(0.1)
+            else:
+                process(row)
+        except Exception:
+            logger.error("Queue worker error; will retry polling")
+            time.sleep(1)
 
 @app.get("/health")
 def health():
-    return jsonify(ok=True, queue_depth=delivery_queue.qsize())
+    with closing(connect()) as db:
+        counts = dict(db.execute("SELECT status,count(*) FROM events GROUP BY status").fetchall())
+    return jsonify(ok=True, queue_depth=counts.get("queued",0), sending=counts.get("sending",0),
+                   failed=counts.get("failed",0), uncertain=counts.get("uncertain",0))
 
 @app.post("/webhook")
 def webhook():
     try:
-        data = request.get_json(force=True)
-        if not isinstance(data, dict):
+        data = json.loads(request.get_data(), parse_float=Decimal)
+        if not isinstance(data,dict):
             raise ValueError("invalid payload")
-        decoded = decode(data)
-        key = event_key(data)
-    except (ValueError, KeyError, TypeError, AttributeError):
-        return jsonify(error="invalid payload"), 400
+        key, inserted = enqueue(data)
+    except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation):
+        return jsonify(error="invalid payload"),400
+    except sqlite3.Error:
+        logger.error("Webhook queue unavailable")
+        return jsonify(error="queue unavailable"),503
+    logger.info("webhook event=%s ticker=%s duplicate=%s",key[:16],data["ticker"],not inserted)
+    return (jsonify(ok=True,queued=True),202) if inserted else (jsonify(ok=True,duplicate=True),200)
 
-    with state_lock:
-        now = time.monotonic()
-        for old_key in list(seen):
-            if now - seen[old_key] > 86400:
-                del seen[old_key]
-        if key in seen or key in pending:
-            return jsonify(ok=True, duplicate=True), 200
-        pending.add(key)
-
-    delivery_queue.put({"key": key, "data": data, "decoded": decoded})
-    return jsonify(ok=True, queued=True), 202
+if os.getenv("WCC_DISABLE_WORKERS") != "1":
+    # Fail closed on Render rather than claim persistence on ephemeral storage.
+    if os.getenv("RENDER") == "true" and not os.path.ismount("/var/data"):
+        raise RuntimeError("WCC V2 requires a persistent Render disk at /var/data")
+    init_db()
+    for n in range(WORKERS):
+        threading.Thread(target=worker,name=f"wcc-worker-{n}",daemon=True).start()
