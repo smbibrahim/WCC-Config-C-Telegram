@@ -20,6 +20,7 @@ class GunicornDeliveryTests(unittest.TestCase):
                     "import app as relay\n"
                     "from decimal import Decimal\n"
                     "import json, os\n"
+                    "relay._refresh_symbol_rules = lambda ticker: None\n"
                     "relay.get_binance_symbol_rules = lambda ticker: {'tick_size': Decimal('0.00001'), 'status':'TRADING'}\n"
                     "def send(text):\n"
                     "    with open(os.environ['MOCK_MESSAGES'], 'a') as f: f.write(json.dumps(text)+'\\n')\n"
