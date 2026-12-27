@@ -17,9 +17,11 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("wcc-relay")
 
 # TradingView webhook acceptance is kept separate from Telegram delivery.
-# A single FIFO worker preserves entry -> close -> reverse-entry ordering.
+# Workers preserve entry -> close -> reverse-entry ordering within each symbol.
 DB_PATH = "/tmp/wcc-config-c-v2.sqlite3"
 WORKERS = 3
+IDLE_POLL_SECONDS = 0.25
+_database_ready = False
 
 TICKER_RE = re.compile(r"^[A-Z0-9]{2,30}(?:[.][A-Z0-9]{1,5})?$")
 EXCHANGE_INFO_TTL_SECONDS = 3600
@@ -167,6 +169,8 @@ def connect():
     return db
 
 def init_db():
+    global _database_ready
+    _database_ready = False
     with closing(connect()) as db:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("""CREATE TABLE IF NOT EXISTS events (
@@ -178,6 +182,7 @@ def init_db():
         # A crash during an HTTP send cannot prove whether Telegram accepted it.
         # Never automatically replay an ambiguous send, or later signals for that pair.
         db.execute("UPDATE events SET status='uncertain', detail='Interrupted during processing; reconcile before replay' WHERE status='sending'")
+    _database_ready = True
 
 def event_key(data):
     fields = [data[k] for k in ("ticker", "time", "order_id", "message", "price")]
@@ -275,19 +280,35 @@ def worker():
         try:
             row = claim()
             if row is None:
-                time.sleep(0.1)
+                time.sleep(IDLE_POLL_SECONDS)
             else:
                 process(row)
         except Exception:
             logger.error("Queue worker error; will retry polling")
             time.sleep(1)
 
+@app.get("/")
 @app.get("/health")
 def health():
-    with closing(connect()) as db:
-        counts = dict(db.execute("SELECT status,count(*) FROM events GROUP BY status").fetchall())
+    # Render's readiness probe must not contend with queue workers for SQLite.
+    # Only mark ready after schema initialization has succeeded.
+    if not _database_ready:
+        return jsonify(ok=False), 503
+    return jsonify(ok=True), 200
+
+@app.get("/status")
+def queue_status():
+    # Separate diagnostics retain the queue counts; a database failure is explicit.
+    if not _database_ready:
+        return jsonify(ok=False, error="queue not initialized"), 503
+    try:
+        with closing(connect()) as db:
+            counts = dict(db.execute("SELECT status,count(*) FROM events GROUP BY status").fetchall())
+    except sqlite3.Error:
+        logger.error("Queue diagnostics unavailable")
+        return jsonify(ok=False, error="queue unavailable"), 503
     return jsonify(ok=True, queue_depth=counts.get("queued",0), sending=counts.get("sending",0),
-                   failed=counts.get("failed",0), uncertain=counts.get("uncertain",0))
+                   failed=counts.get("failed",0), uncertain=counts.get("uncertain",0)), 200
 
 @app.post("/webhook")
 def webhook():

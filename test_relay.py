@@ -108,11 +108,33 @@ class RelayTests(unittest.TestCase):
         with patch.object(app,"telegram_send",side_effect=app.DeliveryUncertain()):
             app.process(app.claim())
         self.assertIsNone(app.claim())
+    def test_readiness_without_db_query(self):
+        with patch.object(app,"jsonify",side_effect=lambda **k:k), patch.object(app,"connect",side_effect=AssertionError("health touched database")):
+            _, status = app.health()
+            self.assertEqual(status,200)
+    def test_readiness_before_init(self):
+        with patch.object(app,"jsonify",side_effect=lambda **k:k), patch.object(app,"_database_ready",False):
+            _, status = app.health()
+            self.assertEqual(status,503)
+    def test_diagnostics_db_failure(self):
+        with patch.object(app,"jsonify",side_effect=lambda **k:k), patch.object(app,"connect",side_effect=app.sqlite3.OperationalError("unavailable")):
+            _, status = app.queue_status()
+            self.assertEqual(status,503)
+    def test_health_http_routes(self):
+        if not HAVE_FLASK:self.skipTest("Flask unavailable")
+        with app.app.test_client() as client:
+            for path in ("/","/health"):
+                self.assertEqual(client.get(path).status_code,200)
+                self.assertEqual(client.head(path).status_code,200)
+                self.assertEqual(client.get(path).json,{"ok":True})
+            with patch.object(app,"_database_ready",False):
+                self.assertEqual(client.get("/health").status_code,503)
+                self.assertEqual(client.get("/status").status_code,503)
     def test_http_route(self):
         if not HAVE_FLASK:self.skipTest("Flask unavailable")
         with app.app.test_client() as client:
             self.assertEqual(client.post("/webhook",json=event()).status_code,202)
             self.assertEqual(client.post("/webhook",json=event()).status_code,200)
-            self.assertEqual(client.get("/health").json["queue_depth"],1)
+            self.assertEqual(client.get("/status").json["queue_depth"],1)
 
 if __name__=="__main__": unittest.main()

@@ -12,8 +12,11 @@ Existing Pine, alert envelope, TP/SL price-move semantics, 1–20x leverage, mar
 
 ## Queue semantics
 SQLite WAL stores accepted payload and event keys before HTTP 202. A worker pool processes distinct symbols concurrently; earlier queued, sending, failed or uncertain events block later events for the same symbol. Known Telegram 429 responses retry up to 3 attempts. Ambiguous transport failures or 5xx responses are NOT automatically replayed, to avoid sending duplicate real signals. A response with Telegram message ID is logged and stored in the temporary database. A successful Telegram send is not a Cornix or Binance fill confirmation.
-Queued events recover only if the same SQLite file remains available; interrupted sending events become uncertain. Render redeploys or instance replacement can erase queued alerts and deduplication history. Operator must reconcile actual Telegram and Cornix records before editing failed/uncertain rows. Do not automatically replay stale entries. The database is not purged automatically. Monitor disk usage and health failed/uncertain counts.
+Queued events recover only if the same SQLite file remains available; interrupted sending events become uncertain. Render redeploys or instance replacement can erase queued alerts and deduplication history. Operator must reconcile actual Telegram and Cornix records before editing failed/uncertain rows. Do not automatically replay stale entries. The database is not purged automatically. Monitor disk usage and `/status` failed/uncertain counts.
 Never run two processes on the same database. Cross-symbol ordering is not guaranteed; per-symbol ordering is by ingress order, not reordered by TradingView timestamps.
 
-## Local validation
-14 core tests passed with mocked exchange/Telegram. Actual Flask HTTP integration skipped locally because dependencies are unavailable. CI runs all 15 with requirements.txt installed. No live order alerts were sent.
+## Render readiness update
+`GET /health`, `GET /`, and their HEAD equivalents return 200 after successful database initialization, without querying SQLite on each probe. Queue counters and database availability are exposed separately at `GET /status`; this endpoint returns 503 if the database is unavailable. Workers poll at 250 ms when idle, rather than 100 ms. Do not use the lightweight health check as proof of delivery to Telegram or Cornix.
+
+## Validation
+Run the core and Flask HTTP regression suite on Python 3.12 and 3.14 in GitHub Actions. The tests mock exchange and Telegram calls and must never send live alerts. Production delivery remains unverified until observed safely.
