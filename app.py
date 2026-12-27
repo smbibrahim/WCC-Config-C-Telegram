@@ -53,33 +53,51 @@ def cornix_symbol_from_ticker(ticker):
             return f"{symbol[:-len(quote)]}/{quote}"
     raise ValueError("cannot resolve TradingView ticker to a Cornix base/quote symbol")
 
+class MetadataUnavailable(ValueError):
+    pass
+
+
 def get_binance_symbol_rules(ticker):
     symbol = normalize_symbol(ticker)
     now = time.monotonic()
     with _exchange_info_lock:
         if now >= _exchange_info_cache["expires_at"]:
-            try:
-                response = requests.get(
-                    "https://fapi.binance.com/fapi/v1/exchangeInfo", timeout=5
-                )
-                response.raise_for_status()
-                payload = response.json()
-                symbols = {}
-                for item in payload.get("symbols", []):
-                    price_filter = next(
-                        (f for f in item.get("filters", []) if f.get("filterType") == "PRICE_FILTER"),
-                        None,
+            failure = "unknown"
+            for attempt in range(3):
+                try:
+                    response = requests.get(
+                        "https://fapi.binance.com/fapi/v1/exchangeInfo", timeout=5
                     )
-                    if price_filter and price_filter.get("tickSize"):
-                        symbols[item["symbol"]] = {
-                            "tick_size": Decimal(price_filter["tickSize"]),
-                            "status": item.get("status"),
-                        }
-                _exchange_info_cache["symbols"] = symbols
-                _exchange_info_cache["expires_at"] = now + EXCHANGE_INFO_TTL_SECONDS
-            except (requests.RequestException, ValueError, KeyError, InvalidOperation) as exc:
-                raise ValueError("could not retrieve Binance symbol price rules") from exc
-
+                    response.raise_for_status()
+                    payload = response.json()
+                    symbols = {}
+                    for item in payload["symbols"]:
+                        price_filter = next(
+                            (f for f in item.get("filters", []) if f.get("filterType") == "PRICE_FILTER"),
+                            None,
+                        )
+                        if price_filter and price_filter.get("tickSize"):
+                            tick = Decimal(price_filter["tickSize"])
+                            if tick.is_finite() and tick > 0:
+                                symbols[item["symbol"]] = {"tick_size": tick, "status": item.get("status")}
+                    if not symbols:
+                        raise ValueError("empty exchange information")
+                    _exchange_info_cache.update(symbols=symbols,
+                        expires_at=time.monotonic() + EXCHANGE_INFO_TTL_SECONDS,
+                        verified_at=time.monotonic())
+                    break
+                except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError, InvalidOperation) as exc:
+                    status = getattr(getattr(exc, "response", None), "status_code", None)
+                    failure = type(exc).__name__ + (f" HTTP {status}" if status is not None else "")
+                    logger.warning("Binance metadata refresh attempt=%s reason=%s", attempt+1, failure)
+                    if attempt < 2:
+                        time.sleep(0.25 * (attempt+1))
+            else:
+                verified = _exchange_info_cache.get("verified_at")
+                if verified is None or time.monotonic() - verified > 86400 or symbol not in _exchange_info_cache["symbols"]:
+                    raise MetadataUnavailable("Binance metadata unavailable: " + failure)
+                logger.warning("Using last verified Binance metadata symbol=%s age_seconds=%.0f",
+                               symbol, time.monotonic()-verified)
         rules = _exchange_info_cache["symbols"].get(symbol)
         if rules is None:
             raise ValueError("ticker is not a listed Binance USD-M futures symbol")
@@ -226,7 +244,7 @@ def claim(wait=False):
                 return None
             _queue_lock.wait()
 
-def finish(row, status, detail=None, message_id=None):
+def finish(row, status, detail=None, message_id=None, release=False):
     if status not in ("sent", "failed", "uncertain"):
         raise ValueError("invalid delivery status")
     with _queue_lock:
@@ -235,7 +253,7 @@ def finish(row, status, detail=None, message_id=None):
             return
         current.update(status=status, detail=detail, telegram_id=message_id)
         current.pop("payload", None)
-        if status == "sent":
+        if status == "sent" or release:
             q = _pending_by_symbol[current["symbol"]]
             q.popleft()
             if not q:
@@ -290,8 +308,15 @@ def process(row):
         if (prev,row["kind"]) in (("long","WCC_SHORT"),("short","WCC_LONG")):
             logger.warning("explicit reversal event=%s; Cornix reversal must be configured and verified",row["event_id"][:16])
         decoded = decode(data)
-    except Exception:
-        finish(row,"failed","Invalid payload or symbol metadata")
+    except Exception as exc:
+        # No Telegram request has occurred. Only rejected entries can be released;
+        # ambiguous delivery or a failed close still requires reconciliation.
+        reason = str(exc) if isinstance(exc, (ValueError, MetadataUnavailable)) else type(exc).__name__
+        # Only internal validation errors are logged; do not log arbitrary payload text.
+        allowed = ("Binance metadata unavailable:", "ticker is not a listed", "Binance futures symbol", "invalid price or tick size", "price rounds to zero", "rounded targets do not bracket entry", "invalid entry parameters", "invalid parameters", "cannot resolve TradingView ticker")
+        if not reason.startswith(allowed):
+            reason = type(exc).__name__
+        finish(row,"failed",reason,release=row["kind"] in ("WCC_LONG","WCC_SHORT"))
         return
     try:
         message_id = telegram_send(decoded["text"])
@@ -329,7 +354,7 @@ def start_delivery_workers():
                 thread = threading.Thread(target=worker, name=f"wcc-worker-{n}", daemon=True)
                 _delivery_threads.append(thread)
                 thread.start()
-            logger.info("WCC V2.2 delivery workers started pid=%d count=%d; restart clears queue and dedup history",
+            logger.info("WCC V2.3 delivery workers started pid=%d count=%d; restart clears queue and dedup history",
                         pid, len(_delivery_threads))
         # A pre-fork thread copied into a child is not an active worker.
         # Refuse readiness instead of accepting alerts into a dead queue.

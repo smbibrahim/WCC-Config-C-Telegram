@@ -1,4 +1,5 @@
 import unittest
+from collections import deque
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -80,19 +81,18 @@ class RelayDecodeTests(unittest.TestCase):
             "order_id": "close-test-1",
             "message": "WCC_CLOSE_LONG|/close BTC/USDT",
         }
-        key = relay.event_key(payload)
-        try:
-            with patch.object(relay.delivery_queue, "put") as enqueue:
-                response = relay.app.test_client().post("/webhook", json=payload)
-                self.assertEqual(response.status_code, 202)
-                self.assertTrue(response.get_json()["queued"])
-                enqueue.assert_called_once()
-                duplicate = relay.app.test_client().post("/webhook", json=payload)
-                self.assertEqual(duplicate.status_code, 200)
-                self.assertTrue(duplicate.get_json()["duplicate"])
-        finally:
-            with relay.state_lock:
-                relay.pending.discard(key)
+        with patch.multiple(relay, _events={}, _pending_by_symbol={}, _sent_history=deque(), _next_seq=0), patch.object(relay, "start_delivery_workers", return_value=True), patch.object(relay, "telegram_send") as send:
+            response = relay.app.test_client().post("/webhook", json=payload)
+            self.assertEqual(response.status_code, 202)
+            self.assertTrue(response.get_json()["queued"])
+            duplicate = relay.app.test_client().post("/webhook", json=payload)
+            self.assertEqual(duplicate.status_code, 200)
+            self.assertTrue(duplicate.get_json()["duplicate"])
+            row = relay.claim()
+            self.assertEqual(row["kind"], "WCC_CLOSE_LONG")
+            self.assertIsNone(relay.claim())
+            send.assert_not_called()
+
 
 
 if __name__ == "__main__":
